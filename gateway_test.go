@@ -193,7 +193,7 @@ func stubClaude(t *testing.T, body string) string {
 
 func TestGwAskSuccess(t *testing.T) {
 	dir := stubClaude(t, `printf '{"type":"result","result":"pong","session_id":"sid-42"}'`)
-	reply, sid, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, nil)
+	reply, sid, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestGwAskSessionFlags(t *testing.T) {
 	argsFile := filepath.Join(dir, "args")
 	t.Setenv("CC2_ARGS_FILE", argsFile)
 
-	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "hi", gwSteps, nil); err != nil {
+	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "hi", gwSteps, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(argsFile)
@@ -219,7 +219,7 @@ func TestGwAskSessionFlags(t *testing.T) {
 		t.Errorf("first turn args = %q, want --session-id and no --resume", first)
 	}
 
-	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "s1", "hi again", gwSteps, nil); err != nil {
+	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "s1", "hi again", gwSteps, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := os.ReadFile(argsFile)
@@ -248,7 +248,7 @@ func TestGwClaudeFlagsHonoursSkipNotRC(t *testing.T) {
 
 func TestGwAskFailureSurfacesStderr(t *testing.T) {
 	dir := stubClaude(t, `echo "boom: not authenticated" >&2; exit 1`)
-	_, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, nil)
+	_, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, "", nil)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -260,7 +260,7 @@ func TestGwAskFailureSurfacesStderr(t *testing.T) {
 func TestGwAskRunsInAttachDirWithConfigDir(t *testing.T) {
 	stubClaude(t, `printf '{"type":"result","result":"'"$PWD|${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
 	work := t.TempDir()
-	reply, _, err := gwAsk(gwAttach{Cwd: work, FlagDir: work, ConfigDir: "/acct/x"}, "", "p", gwSteps, nil)
+	reply, _, err := gwAsk(gwAttach{Cwd: work, FlagDir: work, ConfigDir: "/acct/x"}, "", "p", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestGwAskRunsInAttachDirWithConfigDir(t *testing.T) {
 func TestGwAskDefaultAccountLeavesConfigDirUnset(t *testing.T) {
 	dir := stubClaude(t, `printf '{"type":"result","result":"'"${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
 	t.Setenv("CLAUDE_CONFIG_DIR", "/should/be/stripped")
-	reply, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir, ConfigDir: ""}, "", "p", gwSteps, nil)
+	reply, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir, ConfigDir: ""}, "", "p", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}

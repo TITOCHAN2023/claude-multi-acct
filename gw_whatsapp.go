@@ -271,6 +271,100 @@ func (waProvider) Send(c *gwCreds, chatID, text string) error {
 	return nil
 }
 
+// waExtractMedia 把消息里的图片/文档/语音/视频下载下来。
+// 返回该附件自带的说明文字(caption)与附件本身。
+func waExtractMedia(ctx context.Context, cli *whatsmeow.Client, msg *waE2E.Message) (string, []gwMedia) {
+	type cand struct {
+		dl      whatsmeow.DownloadableMessage
+		mime    string
+		name    string
+		caption string
+	}
+	var c cand
+	switch {
+	case msg.GetImageMessage() != nil:
+		m := msg.GetImageMessage()
+		c = cand{m, m.GetMimetype(), "", m.GetCaption()}
+	case msg.GetDocumentMessage() != nil:
+		m := msg.GetDocumentMessage()
+		c = cand{m, m.GetMimetype(), m.GetFileName(), m.GetCaption()}
+	case msg.GetAudioMessage() != nil:
+		m := msg.GetAudioMessage()
+		c = cand{m, m.GetMimetype(), "", ""}
+	case msg.GetVideoMessage() != nil:
+		m := msg.GetVideoMessage()
+		c = cand{m, m.GetMimetype(), "", m.GetCaption()}
+	default:
+		return "", nil
+	}
+	data, err := cli.Download(ctx, c.dl)
+	if err != nil {
+		gwLog(L("downloading a WhatsApp attachment failed: %v", "下载 WhatsApp 附件失败: %v"), err)
+		return c.caption, nil
+	}
+	return c.caption, []gwMedia{{Name: c.name, Mime: c.mime, Data: data}}
+}
+
+// SendFile 把本地文件回传到聊天。图片按图片发, 其余按文档发。
+func (waProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
+	waMu.Lock()
+	cli := waCli
+	waMu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return fmt.Errorf("%s", L("WhatsApp is not connected", "WhatsApp 未连接"))
+	}
+	to, err := types.ParseJID(chatID)
+	if err != nil {
+		return err
+	}
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	mime := mimeOfPath(path)
+	ctx := context.Background()
+
+	var msg *waE2E.Message
+	if strings.HasPrefix(mime, "image/") {
+		up, err := cli.Upload(ctx, data, whatsmeow.MediaImage)
+		if err != nil {
+			return err
+		}
+		msg = &waE2E.Message{ImageMessage: &waE2E.ImageMessage{
+			Caption:       proto.String(caption),
+			Mimetype:      proto.String(mime),
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256,
+			FileSHA256:    up.FileSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+		}}
+	} else {
+		up, err := cli.Upload(ctx, data, whatsmeow.MediaDocument)
+		if err != nil {
+			return err
+		}
+		msg = &waE2E.Message{DocumentMessage: &waE2E.DocumentMessage{
+			Caption:       proto.String(caption),
+			FileName:      proto.String(filepath.Base(path)),
+			Mimetype:      proto.String(mime),
+			URL:           proto.String(up.URL),
+			DirectPath:    proto.String(up.DirectPath),
+			MediaKey:      up.MediaKey,
+			FileEncSHA256: up.FileEncSHA256,
+			FileSHA256:    up.FileSHA256,
+			FileLength:    proto.Uint64(up.FileLength),
+		}}
+	}
+	resp, err := cli.SendMessage(ctx, to, msg)
+	if err != nil {
+		return err
+	}
+	waMarkSent(resp.ID)
+	return nil
+}
+
 func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) error {
 	container, err := waContainer(ctx)
 	if err != nil {
@@ -314,13 +408,18 @@ func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) erro
 			if text == "" {
 				text = e.Message.GetExtendedTextMessage().GetText()
 			}
-			if text == "" { // 图片/语音等一律不接
+			caption, media := waExtractMedia(ctx, cli, e.Message)
+			if caption != "" {
+				text = caption
+			}
+			if text == "" && len(media) == 0 {
 				return
 			}
 			onMsg(gwMsg{
 				ChatID: e.Info.Chat.ToNonAD().String(),
 				UserID: e.Info.Sender.ToNonAD().String(),
 				Text:   text,
+				Media:  media,
 			})
 		}
 	})

@@ -22,7 +22,11 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
+	"mime/multipart"
 	"net/http"
+	"net/url"
+	"os"
+	"path/filepath"
 	"strings"
 	"sync"
 	"time"
@@ -201,32 +205,219 @@ func (fsProvider) Send(c *gwCreds, chatID, text string) error {
 	return nil
 }
 
-// 把一条 im.message.receive_v1 事件转成 gwMsg; 非文本消息返回 false。
-func fsToMsg(e *larkim.P2MessageReceiveV1) (gwMsg, bool) {
+// fsResource 下载消息里的图片/文件。
+// kind 只能是 "image" 或 "file" —— 飞书按这个区分资源类型。
+func fsResource(c *gwCreds, messageID, fileKey, kind string) ([]byte, error) {
+	tok, err := fsToken(c)
+	if err != nil {
+		return nil, err
+	}
+	u := fmt.Sprintf("%s/im/v1/messages/%s/resources/%s?type=%s",
+		fsBase, url.PathEscape(messageID), url.PathEscape(fileKey), kind)
+	req, err := http.NewRequest("GET", u, nil)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	resp, err := fsClient.Do(req)
+	if err != nil {
+		return nil, err
+	}
+	defer resp.Body.Close()
+	data, err := io.ReadAll(io.LimitReader(resp.Body, gwMaxMediaBytes+1))
+	if err != nil {
+		return nil, err
+	}
+	// 出错时飞书返回的是 JSON 而不是二进制
+	if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
+		var r struct {
+			Code int    `json:"code"`
+			Msg  string `json:"msg"`
+		}
+		json.Unmarshal(data, &r)
+		return nil, fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	}
+	return data, nil
+}
+
+// 群里 @机器人 会带上 @_user_1 这样的占位符, 去掉
+var fsMentionCleaner = strings.NewReplacer(
+	"@_user_1", "", "@_user_2", "", "@_user_3", "", "@_all", "")
+
+// 把一条 im.message.receive_v1 事件转成 gwMsg; 无法处理的类型返回 false。
+func fsToMsg(c *gwCreds, e *larkim.P2MessageReceiveV1) (gwMsg, bool) {
 	if e == nil || e.Event == nil || e.Event.Message == nil {
 		return gwMsg{}, false
 	}
 	m := e.Event.Message
-	if m.MessageType == nil || *m.MessageType != "text" || m.Content == nil || m.ChatId == nil {
-		return gwMsg{}, false
-	}
-	var content struct {
-		Text string `json:"text"`
-	}
-	if json.Unmarshal([]byte(*m.Content), &content) != nil || content.Text == "" {
-		return gwMsg{}, false
-	}
-	// 群里 @机器人 会带上 @_user_1 这样的占位符, 去掉
-	text := strings.TrimSpace(strings.NewReplacer(
-		"@_user_1", "", "@_user_2", "", "@_user_3", "", "@_all", "").Replace(content.Text))
-	if text == "" {
+	if m.MessageType == nil || m.Content == nil || m.ChatId == nil || m.MessageId == nil {
 		return gwMsg{}, false
 	}
 	user := ""
 	if e.Event.Sender != nil && e.Event.Sender.SenderId != nil && e.Event.Sender.SenderId.OpenId != nil {
 		user = *e.Event.Sender.SenderId.OpenId
 	}
-	return gwMsg{ChatID: *m.ChatId, UserID: user, Text: text}, true
+	out := gwMsg{ChatID: *m.ChatId, UserID: user}
+
+	var content struct {
+		Text     string `json:"text"`
+		ImageKey string `json:"image_key"`
+		FileKey  string `json:"file_key"`
+		FileName string `json:"file_name"`
+	}
+	if json.Unmarshal([]byte(*m.Content), &content) != nil {
+		return gwMsg{}, false
+	}
+
+	switch *m.MessageType {
+	case "text":
+		out.Text = strings.TrimSpace(fsMentionCleaner.Replace(content.Text))
+	case "image":
+		data, err := fsResource(c, *m.MessageId, content.ImageKey, "image")
+		if err != nil {
+			gwLog(L("downloading a Feishu image failed: %v", "下载飞书图片失败: %v"), err)
+			return gwMsg{}, false
+		}
+		out.Media = []gwMedia{{Name: content.ImageKey + ".png", Mime: "image/png", Data: data}}
+	case "file", "audio", "media":
+		data, err := fsResource(c, *m.MessageId, content.FileKey, "file")
+		if err != nil {
+			gwLog(L("downloading a Feishu file failed: %v", "下载飞书文件失败: %v"), err)
+			return gwMsg{}, false
+		}
+		out.Media = []gwMedia{{Name: content.FileName, Data: data}}
+	default:
+		return gwMsg{}, false
+	}
+	if out.Text == "" && len(out.Media) == 0 {
+		return gwMsg{}, false
+	}
+	return out, true
+}
+
+// fsUploadImage 上传图片拿 image_key。
+func fsUploadImage(c *gwCreds, data []byte, name string) (string, error) {
+	tok, err := fsToken(c)
+	if err != nil {
+		return "", err
+	}
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	w.WriteField("image_type", "message")
+	part, err := w.CreateFormFile("image", name)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", err
+	}
+	w.Close()
+
+	req, err := http.NewRequest("POST", fsBase+"/im/v1/images", &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	var r struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			ImageKey string `json:"image_key"`
+		} `json:"data"`
+	}
+	if err := fsDo(req, &r); err != nil {
+		return "", err
+	}
+	if r.Code != 0 {
+		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	}
+	return r.Data.ImageKey, nil
+}
+
+// fsUploadFile 上传普通文件拿 file_key。
+func fsUploadFile(c *gwCreds, data []byte, name string) (string, error) {
+	tok, err := fsToken(c)
+	if err != nil {
+		return "", err
+	}
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	w.WriteField("file_type", "stream")
+	w.WriteField("file_name", name)
+	part, err := w.CreateFormFile("file", name)
+	if err != nil {
+		return "", err
+	}
+	if _, err := part.Write(data); err != nil {
+		return "", err
+	}
+	w.Close()
+
+	req, err := http.NewRequest("POST", fsBase+"/im/v1/files", &body)
+	if err != nil {
+		return "", err
+	}
+	req.Header.Set("Authorization", "Bearer "+tok)
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	var r struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+		Data struct {
+			FileKey string `json:"file_key"`
+		} `json:"data"`
+	}
+	if err := fsDo(req, &r); err != nil {
+		return "", err
+	}
+	if r.Code != 0 {
+		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	}
+	return r.Data.FileKey, nil
+}
+
+// SendFile 回传本地文件; 图片按 image 发, 其余按 file 发。
+func (p fsProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
+	data, err := os.ReadFile(path)
+	if err != nil {
+		return err
+	}
+	name := filepath.Base(path)
+	var msgType string
+	var content []byte
+	if strings.HasPrefix(mimeOfPath(path), "image/") {
+		key, err := fsUploadImage(c, data, name)
+		if err != nil {
+			return err
+		}
+		msgType = "image"
+		content, _ = json.Marshal(map[string]string{"image_key": key})
+	} else {
+		key, err := fsUploadFile(c, data, name)
+		if err != nil {
+			return err
+		}
+		msgType = "file"
+		content, _ = json.Marshal(map[string]string{"file_key": key})
+	}
+	body, _ := json.Marshal(map[string]string{
+		"receive_id": chatID, "msg_type": msgType, "content": string(content),
+	})
+	var r struct {
+		Code int    `json:"code"`
+		Msg  string `json:"msg"`
+	}
+	tok, err := fsToken(c)
+	if err != nil {
+		return err
+	}
+	if err := fsPost(fsBase+"/im/v1/messages?receive_id_type=chat_id", tok, body, &r); err != nil {
+		return err
+	}
+	if r.Code != 0 {
+		return fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	}
+	return nil
 }
 
 // 起一条长连接, 每条文本消息交给 onMsg。Start 内部是 select{} 永不返回,
@@ -234,7 +425,7 @@ func fsToMsg(e *larkim.P2MessageReceiveV1) (gwMsg, bool) {
 func fsConnect(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) <-chan error {
 	handler := dispatcher.NewEventDispatcher("", "").
 		OnP2MessageReceiveV1(func(_ context.Context, e *larkim.P2MessageReceiveV1) error {
-			if m, ok := fsToMsg(e); ok {
+			if m, ok := fsToMsg(c, e); ok {
 				onMsg(m)
 			}
 			return nil

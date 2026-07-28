@@ -212,6 +212,7 @@ type gwMsg struct {
 	ChatID string // 回复目标
 	UserID string // 发送者 (展示/审计用)
 	Text   string
+	Media  []gwMedia // 随消息发来的图片/文档/语音
 }
 
 var errGwNoPair = errors.New("pairing not supported")
@@ -574,7 +575,7 @@ func gwTimeout() time.Duration {
 // gwAsk 在挂载点的账号 + 目录下跑一次 headless claude, 走 stream-json 边跑边汇报。
 // sessionID 为空则新建会话; onStep 为 nil 表示只要最终答案。
 // 返回(回复, 新的 sessionID, error)。
-func gwAsk(at gwAttach, sessionID, prompt, verbosity string, onStep func(string)) (string, string, error) {
+func gwAsk(at gwAttach, sessionID, prompt, verbosity, name string, onStep func(string)) (string, string, error) {
 	path, err := exec.LookPath("claude")
 	if err != nil {
 		return "", sessionID, fmt.Errorf(L("cannot find the claude executable: %v", "找不到 claude 可执行文件: %v"), err)
@@ -585,6 +586,10 @@ func gwAsk(at gwAttach, sessionID, prompt, verbosity string, onStep func(string)
 	if sessionID == "" {
 		sessionID = newUUID()
 		args = append(args, "--session-id", sessionID)
+		if name != "" {
+			// 起个名字, 这样回终端 /resume 时一眼能认出哪段是聊天里的
+			args = append(args, "--name", name)
+		}
 	} else {
 		args = append(args, "--resume", sessionID)
 	}
@@ -712,7 +717,7 @@ func (d *gwDaemon) sessKey(chat string, a gwAttach) string { return chat + "|" +
 
 func (d *gwDaemon) handle(m gwMsg) {
 	text := strings.TrimSpace(m.Text)
-	if text == "" {
+	if text == "" && len(m.Media) == 0 {
 		return
 	}
 	// 白名单: 未授权一律不碰 claude
@@ -723,11 +728,12 @@ func (d *gwDaemon) handle(m gwMsg) {
 	}
 	// 触发前缀 (自问自答场景下可用它把"记事"和"指令"分开)
 	if p := d.creds.Prefix; p != "" {
-		if !strings.HasPrefix(text, p) {
-			return
-		}
-		text = strings.TrimSpace(strings.TrimPrefix(text, p))
-		if text == "" {
+		switch {
+		case strings.HasPrefix(text, p):
+			text = strings.TrimSpace(strings.TrimPrefix(text, p))
+		case text == "" && len(m.Media) > 0:
+			// 只发了张图没配文字 —— 没法带前缀, 放行
+		default:
 			return
 		}
 	}
@@ -746,12 +752,30 @@ func (d *gwDaemon) handle(m gwMsg) {
 	lk.Lock()
 	defer lk.Unlock()
 
+	// 附件先落盘, 再把路径写进提示词 —— Claude Code 的 Read 能直接读图片/PDF
+	var paths []string
+	for _, media := range m.Media {
+		path, err := saveMedia(d.kind, media, time.Now())
+		if err != nil {
+			gwLog(L("dropped an attachment: %v", "丢弃一个附件: %v"), err)
+			d.send(m.ChatID, "⚠️ "+err.Error())
+			continue
+		}
+		paths = append(paths, path)
+	}
+	prompt := buildPrompt(text, paths)
+
 	key := d.sessKey(m.ChatID, at)
 	d.mu.Lock()
 	sid := d.state.Sessions[key]
 	d.mu.Unlock()
 
-	gwLog("%s %s -> claude (%s): %.60s", at.Account, m.ChatID, filepath.Base(at.Cwd), text)
+	if len(paths) > 0 {
+		gwLog("%s %s -> claude (%s): %d attachment(s) + %.40s",
+			at.Account, m.ChatID, filepath.Base(at.Cwd), len(paths), text)
+	} else {
+		gwLog("%s %s -> claude (%s): %.60s", at.Account, m.ChatID, filepath.Base(at.Cwd), text)
+	}
 
 	// 过程汇报: 攒一小批再发, 免得被平台限流
 	verbosity := d.creds.verbosity()
@@ -762,11 +786,12 @@ func (d *gwDaemon) handle(m gwMsg) {
 		onStep = steps.add
 	}
 
-	reply, newSid, err := gwAsk(at, sid, text, verbosity, onStep)
+	name := "cc2 " + d.prov.Name()
+	reply, newSid, err := gwAsk(at, sid, prompt, verbosity, name, onStep)
 	if err != nil && sid != "" {
 		// 会话文件被删/损坏时 resume 会失败, 自动开新会话重试一次
 		gwLog(L("resume failed (%v), starting a fresh session", "resume 失败 (%v), 改开新会话"), err)
-		reply, newSid, err = gwAsk(at, "", text, verbosity, onStep)
+		reply, newSid, err = gwAsk(at, "", prompt, verbosity, name, onStep)
 	}
 	if steps != nil {
 		steps.stop() // 把剩下的过程发完, 再发最终答案
@@ -782,6 +807,25 @@ func (d *gwDaemon) handle(m gwMsg) {
 		d.mu.Unlock()
 	}
 	d.send(m.ChatID, reply)
+	d.sendFiles(m.ChatID, outboundFiles(reply, at.Cwd))
+}
+
+// sendFiles 把回复里引用的本地图片/PDF 回传到聊天
+func (d *gwDaemon) sendFiles(chat string, paths []string) {
+	if len(paths) == 0 {
+		return
+	}
+	sender, ok := d.prov.(gwFileSender)
+	if !ok {
+		return
+	}
+	for _, p := range paths {
+		if err := sender.SendFile(d.creds, chat, p, ""); err != nil {
+			gwLog(L("sending %s failed: %v", "回传 %s 失败: %v"), filepath.Base(p), err)
+			continue
+		}
+		gwLog(L("sent %s", "已回传 %s"), filepath.Base(p))
+	}
 }
 
 // command 处理 /开头的控制命令; 返回 true 表示已消费, 不再当作提示词。
@@ -799,6 +843,7 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 				"/use <n>       route this chat to session n\n"+
 				"/status        current account / dir / session\n"+
 				"/new           start a fresh Claude conversation\n"+
+				"/session       how to continue this chat in a terminal\n"+
 				"/verbose <l>   how much of Claude's work to relay:\n"+
 				"                 quiet = final answer only\n"+
 				"                 steps = + tool calls (default)\n"+
@@ -811,6 +856,7 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 				"/use <n>       把本对话切到第 n 个会话\n"+
 				"/status        当前账号 / 目录 / 会话\n"+
 				"/new           另起一段全新的 Claude 对话\n"+
+				"/session       如何在终端里接着聊这段对话\n"+
 				"/verbose <级别> 转发多少过程:\n"+
 				"                 quiet = 只发最终答案\n"+
 				"                 steps = + 工具调用 (默认)\n"+
@@ -871,6 +917,27 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 		d.send(chat, fmt.Sprintf(L("gateway: %s (%s)\naccount: %s\ndir: %s\npid: %d\nclaude session: %s",
 			"网关: %s (%s)\n账号: %s\n目录: %s\npid: %d\nclaude 会话: %s"),
 			d.prov.Name(), d.creds.Label, at.Account, at.Cwd, at.Pid, sid))
+		return true
+	case "session", "resume":
+		if !ok {
+			d.send(chat, L("(no live cc2 session)", "(没有活着的 cc2 会话)"))
+			return true
+		}
+		d.mu.Lock()
+		sid := d.state.Sessions[d.sessKey(chat, at)]
+		d.mu.Unlock()
+		if sid == "" {
+			d.send(chat, L("no Claude conversation yet — send something first.",
+				"这段对话还没开始 —— 先发点什么。"))
+			return true
+		}
+		acct := at.Account
+		if acct == "default" {
+			acct = ""
+		}
+		d.send(chat, fmt.Sprintf(L("this chat's Claude conversation: %s\n\ncontinue it in a terminal:\n  cd %s\n  cc2 %s --resume %s",
+			"本对话对应的 Claude 会话: %s\n\n在终端里接着聊:\n  cd %s\n  cc2 %s --resume %s"),
+			sid, at.Cwd, acct, sid))
 		return true
 	case "verbose", "verbosity":
 		if len(fields) < 2 {
@@ -974,6 +1041,7 @@ func gwServe(kind string) {
 		}
 	}()
 
+	pruneMedia(kind)
 	gwLog(L("%s gateway daemon up (%s), allowlist %d, %d live session(s)",
 		"%s 网关守护进程启动 (%s), 白名单 %d 个, %d 个活会话"),
 		p.Name(), c.Label, len(c.Allowed), len(liveAttach(kind)))
@@ -1014,6 +1082,8 @@ func cmdGw(args []string) {
 		gwVerbosity(rest)
 	case "proxy":
 		gwProxy(rest)
+	case "session", "sessions":
+		gwSessions(rest)
 	case "serve":
 		if len(rest) == 0 {
 			die(L("usage: cc2 gw serve <tg|ws|feishu>", "用法: cc2 gw serve <tg|ws|feishu>"))
@@ -1296,6 +1366,28 @@ func gwProxy(args []string) {
 	}
 }
 
+// cc2 gw session <网关>: 列出各聊天对应的 claude 会话, 以及怎么在终端里接着聊
+func gwSessions(args []string) {
+	kind, _, _ := gwMustKind(args, L("usage: cc2 gw session <tg|ws|feishu>", "用法: cc2 gw session <tg|ws|feishu>"))
+	st := loadGwState(kind)
+	if len(st.Sessions) == 0 {
+		fmt.Println(L("(no chat conversations yet)", "(还没有聊天对话)"))
+		return
+	}
+	fmt.Println(L("Chat conversations on this gateway:", "该网关上的聊天对话:"))
+	for key, sid := range st.Sessions {
+		chat, rest, _ := strings.Cut(key, "|")
+		acct, cwd, _ := strings.Cut(rest, "|")
+		if acct == "default" {
+			acct = ""
+		}
+		fmt.Printf("  chat %s  ->  %s\n", chat, sid)
+		fmt.Printf("      cd %s && cc2 %s --resume %s\n", cwd, acct, sid)
+	}
+	fmt.Println(L("  (chat and terminal are separate conversations; this is how you pick one up in the other)",
+		"  (聊天与终端是两段独立对话; 这是把聊天那段接回终端的办法)"))
+}
+
 func gwPair(args []string) {
 	kind, _, _ := gwMustKind(args, L("usage: cc2 gw pair <tg|ws|feishu>", "用法: cc2 gw pair <tg|ws|feishu>"))
 	c, err := loadCreds(kind)
@@ -1469,6 +1561,7 @@ func gwHelp() {
   cc2 gw proxy <kind> [direct|env|<url>]
                                    direct = ignore https_proxy (corporate relays often
                                    block web.whatsapp.com with a 504 on CONNECT)
+  cc2 gw session <kind>            list chat conversations + how to resume them in a terminal
   cc2 gw log   <kind>              tail the daemon log
   cc2 gw stop  [kind]              stop the gateway daemon(s)
   cc2 gw logout <kind>             delete stored credentials
@@ -1504,6 +1597,7 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
   cc2 gw proxy <网关> [direct|env|<url>]
                                  direct = 绕开 https_proxy (公司内网中继常常不放行
                                  web.whatsapp.com, CONNECT 直接被以 504 拒掉)
+  cc2 gw session <网关>            列出聊天对话, 以及怎么在终端里接着聊
   cc2 gw log   <网关>              查看守护进程日志
   cc2 gw stop  [网关]              停止网关守护进程
   cc2 gw logout <网关>             删除已存凭证
