@@ -69,6 +69,15 @@ func waWasSent(id string) bool {
 
 func waLogger() waLog.Logger { return waLog.Stdout("wa", "WARN", false) }
 
+// waSelfJID 取自己的 JID。必须容忍为空: LoggedOut 会把 Store.ID 清掉,
+// 而此时可能还有排队的 Connected 事件要处理, 直接解引用就是空指针 panic。
+func waSelfJID(cli *whatsmeow.Client) string {
+	if cli == nil || cli.Store == nil || cli.Store.ID == nil {
+		return "?"
+	}
+	return cli.Store.ID.ToNonAD().String()
+}
+
 // waNewClient 按凭证里的代理设置建连接。
 //
 // whatsmeow 默认会读 https_proxy —— 公司内网的中继常常不放行 web.whatsapp.com
@@ -156,6 +165,19 @@ func (p waProvider) Login(c *gwCreds, opt map[string]string, in *bufio.Reader) e
 	}
 	defer cli.Disconnect()
 
+	// 扫码成功后 whatsmeow 还要重连一次、上传 prekeys 才算注册完成。
+	// 这时候断开, 服务端会认为会话没建成 —— 下次连上直接 LoggedOut。
+	// 所以要等到 Connected 再收工。
+	connected := make(chan struct{}, 1)
+	cli.AddEventHandler(func(evt any) {
+		if _, ok := evt.(*events.Connected); ok {
+			select {
+			case connected <- struct{}{}:
+			default:
+			}
+		}
+	})
+
 	qrCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
 	defer cancel()
 	qrChan, err := cli.GetQRChannel(qrCtx)
@@ -176,8 +198,20 @@ func (p waProvider) Login(c *gwCreds, opt map[string]string, in *bufio.Reader) e
 			fmt.Printf(L("  (this code expires in %s; a new one will be printed)\n",
 				"  (该二维码 %s 后过期, 会自动打印新的)\n"), item.Timeout.Round(time.Second))
 		case "success":
-			jid := cli.Store.ID.ToNonAD().String()
-			fmt.Printf(L("\n  ✓ linked as %s\n", "\n  ✓ 已连接为 %s\n"), jid)
+			jid := waSelfJID(cli)
+			fmt.Print(L("\n  ✓ scanned — finishing registration…\n", "\n  ✓ 已扫码 —— 正在完成注册…\n"))
+			select {
+			case <-connected:
+			case <-time.After(60 * time.Second):
+				return fmt.Errorf("%s", L("paired but never finished connecting; try again",
+					"配对了但一直没连上, 请重试"))
+			}
+			// 连上之后 prekeys 是后台上传的, 给它一点时间落库再断开
+			time.Sleep(5 * time.Second)
+			if j := waSelfJID(cli); j != "?" {
+				jid = j
+			}
+			fmt.Printf(L("  ✓ linked as %s\n", "  ✓ 已连接为 %s\n"), jid)
 			c.setField("jid", jid)
 			c.allow(jid)
 			if !cli.Store.LID.IsEmpty() { // 新版寻址可能用 @lid, 一并放行
@@ -257,15 +291,21 @@ func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) erro
 
 	// 只处理守护进程起来之后的新消息, 免得重连时把离线积压全重放一遍
 	since := time.Now()
+	loggedOut := make(chan struct{}, 1)
 	cli.AddEventHandler(func(evt any) {
 		switch e := evt.(type) {
 		case *events.Connected:
-			gwLog(L("WhatsApp connected as %s", "WhatsApp 已连接: %s"), cli.Store.ID.ToNonAD())
+			gwLog(L("WhatsApp connected as %s", "WhatsApp 已连接: %s"), waSelfJID(cli))
 		case *events.Disconnected:
 			gwLog(L("WhatsApp disconnected (auto-reconnecting)", "WhatsApp 断开 (会自动重连)"))
 		case *events.LoggedOut:
-			gwLog(L("WhatsApp logged out on the phone — re-run: cc2 gw login ws --relogin",
-				"手机上解除了这台设备 —— 重新执行: cc2 gw login ws --relogin"))
+			gwLog(L("WhatsApp session invalidated (reason: %v, on-connect: %v) — re-pair with: cc2 gw login ws --relogin",
+				"WhatsApp 会话已失效 (原因: %v, 连接时发生: %v) —— 重新配对: cc2 gw login ws --relogin"),
+				e.Reason, e.OnConnect)
+			select {
+			case loggedOut <- struct{}{}:
+			default:
+			}
 		case *events.Message:
 			if e.Info.Timestamp.Before(since) || waWasSent(e.Info.ID) {
 				return
@@ -301,6 +341,12 @@ func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) erro
 	if self, err := p.selfChat(c); err == nil {
 		gwLog(L("self-chat ready — message yourself at %s", "自问自答就绪 —— 在 %s 的\"给自己发消息\"里输入"), self)
 	}
-	<-ctx.Done()
-	return nil
+	select {
+	case <-ctx.Done():
+		return nil
+	case <-loggedOut:
+		// 会话失效了就别空转, 让守护进程带着明确错误退出
+		return fmt.Errorf("%s", L("WhatsApp session invalidated — re-pair with: cc2 gw login ws --relogin",
+			"WhatsApp 会话已失效 —— 重新配对: cc2 gw login ws --relogin"))
+	}
 }

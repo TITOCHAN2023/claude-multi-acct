@@ -1351,14 +1351,44 @@ func gwLs() {
 	fmt.Printf("  %s%s%s%s%s\n", pad(L("GATEWAY", "网关"), 12), pad(L("ALIAS", "别名"), 10),
 		pad(L("LOGIN", "登录"), 22), pad(L("DAEMON", "守护进程"), 14), L("ATTACHED SESSIONS", "已挂载会话"))
 	fmt.Println("  " + strings.Repeat("-", 96))
+	// 并发做活体校验 —— 光看凭证文件在不在会骗人 (比如 WhatsApp 设备被解绑后
+	// 标签还留着), 而这一列的意义就是"现在还能不能用"
+	type vres struct{ label, err string }
+	verified := map[string]vres{}
+	var vmu sync.Mutex
+	var vwg sync.WaitGroup
+	for _, k := range gwKinds {
+		c, err := loadCreds(k)
+		if err != nil {
+			continue
+		}
+		vwg.Add(1)
+		go func(k string, c *gwCreds) {
+			defer vwg.Done()
+			label, err := gwProviderOf(k).Verify(c)
+			vmu.Lock()
+			defer vmu.Unlock()
+			if err != nil {
+				verified[k] = vres{err: err.Error()}
+				return
+			}
+			verified[k] = vres{label: label}
+		}(k, c)
+	}
+	vwg.Wait()
+
 	for _, k := range gwKinds {
 		p := gwProviderOf(k)
 		login := L("· not logged in", "· 未登录")
 		if c, err := loadCreds(k); err == nil {
-			if len(c.Allowed) == 0 {
+			v := verified[k]
+			switch {
+			case v.err != "":
+				login = L("✗ invalid", "✗ 已失效")
+			case len(c.Allowed) == 0:
 				login = L("! no allowlist", "! 无白名单")
-			} else {
-				login = "✓ " + c.Label
+			default:
+				login = "✓ " + v.label
 			}
 		}
 		dm := "-"
