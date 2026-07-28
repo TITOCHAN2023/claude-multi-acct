@@ -8,7 +8,6 @@ package main
 
 import (
 	"encoding/json"
-	"fmt"
 	"net/http"
 	"net/http/httptest"
 	"os"
@@ -346,47 +345,51 @@ func TestE2EFullRoundTrip(t *testing.T) {
 	}
 }
 
-// 两个 cc2 同时起, 只能有一个守护进程 (一个 bot token 只允许一条长轮询)
-func TestE2ESingleDaemonAcrossSessions(t *testing.T) {
+// 一个网关同时只服务一个绑定: 第二个会话必须被拒, 且不能把第一个挤掉
+func TestE2ESecondSessionIsRefused(t *testing.T) {
 	e := setupE2E(t)
 	e.mustRun("gw", "login", "tg", "--token", "123:TEST", "--allow", "555")
 
-	var procs []*exec.Cmd
-	for i := 0; i < 2; i++ {
-		dir := filepath.Join(e.proj, fmt.Sprintf("p%d", i))
-		os.MkdirAll(dir, 0o755)
-		c := exec.Command(e.bin, "work2", "tg")
-		c.Env, c.Dir = e.env, dir
-		if err := c.Start(); err != nil {
-			t.Fatal(err)
-		}
-		procs = append(procs, c)
+	first := exec.Command(e.bin, "work2", "tg")
+	first.Env, first.Dir = e.env, e.proj
+	if err := first.Start(); err != nil {
+		t.Fatal(err)
 	}
 	defer func() {
-		for _, c := range procs {
-			c.Process.Kill()
-			c.Wait()
-		}
+		first.Process.Kill()
+		first.Wait()
 	}()
-
 	e.waitPolling(20 * time.Second)
-	waitFor(t, "both sessions to attach", 20*time.Second, func() bool {
-		var list []gwAttach
-		b, err := os.ReadFile(filepath.Join(e.home, ".gateways", "tg.attach.json"))
-		if err != nil || json.Unmarshal(b, &list) != nil {
-			return false
-		}
-		return len(list) == 2
-	})
 
-	// 只有一个 daemon 进程在跑
-	out, _ := exec.Command("pgrep", "-f", e.bin+" gw serve tg").Output()
-	if n := len(strings.Fields(string(out))); n > 1 {
-		t.Errorf("found %d gateway daemons, want 1", n)
+	// 换个目录再起一个 —— 应该直接失败, 并说清楚被谁占着
+	other := filepath.Join(e.proj, "other")
+	os.MkdirAll(other, 0o755)
+	cmd := exec.Command(e.bin, "work2", "tg")
+	cmd.Env, cmd.Dir = e.env, other
+	out, err := cmd.CombinedOutput()
+	if err == nil {
+		t.Fatalf("the second session should have been refused, got:\n%s", out)
 	}
-	// 聊天里能看到两个可切换目标
+	if !strings.Contains(string(out), e.proj) {
+		t.Errorf("refusal should name the existing binding, got:\n%s", out)
+	}
+	if strings.Contains(string(out), "interactive stub") {
+		t.Error("claude must not be launched when the gateway is already bound")
+	}
+
+	// 第一个会话还得好好的
+	var list []gwAttach
+	b, rerr := os.ReadFile(filepath.Join(e.home, ".gateways", "tg.attach.json"))
+	if rerr != nil || json.Unmarshal(b, &list) != nil {
+		t.Fatal("cannot read attachments")
+	}
+	if len(list) != 1 || list[0].Cwd != e.proj {
+		t.Errorf("the original binding should be untouched, got %+v", list)
+	}
+
+	// 而且它仍然能收消息
 	e.tg.inject(555, "/targets")
 	waitFor(t, "the /targets reply", 20*time.Second, func() bool {
-		return strings.Contains(strings.Join(e.tg.sentTo("555"), ""), "2)")
+		return strings.Contains(strings.Join(e.tg.sentTo("555"), ""), e.proj)
 	})
 }

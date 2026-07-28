@@ -128,23 +128,63 @@ func TestAttachLifecycle(t *testing.T) {
 	live := gwAttach{Account: "a", Cwd: "/tmp/a", Pid: os.Getpid()}
 	dead := gwAttach{Account: "b", Cwd: "/tmp/b", Pid: deadPid}
 
-	addAttach("tg", live)
-	addAttach("tg", dead)
-	if got := readAttach("tg"); len(got) != 2 {
-		t.Fatalf("readAttach = %d entries, want 2", len(got))
+	if err := claimAttach("tg", live); err != nil {
+		t.Fatal(err)
 	}
-	// 死掉的会话在读取时就被过滤, prune 会把它从盘上抹掉
+	// 死掉的挂载点不算占用, 新的应该能顶上来
+	writeAttach("tg", []gwAttach{dead})
+	if err := claimAttach("tg", live); err != nil {
+		t.Fatalf("a dead attachment must not block a new binding: %v", err)
+	}
 	got := pruneAttach("tg")
 	if len(got) != 1 || got[0].Account != "a" {
 		t.Fatalf("pruneAttach = %+v, want only the live one", got)
 	}
-	if len(readAttach("tg")) != 1 {
-		t.Error("prune should have rewritten the file")
+	// 同一个挂载点重新注册不算冲突
+	if err := claimAttach("tg", live); err != nil {
+		t.Errorf("re-registering the same attachment should be fine: %v", err)
 	}
-	// 同一 pid 再注册 = 覆盖, 不重复
-	addAttach("tg", gwAttach{Account: "a2", Cwd: "/tmp/a2", Pid: os.Getpid()})
-	if got := liveAttach("tg"); len(got) != 1 || got[0].Account != "a2" {
-		t.Fatalf("re-attach should replace same pid, got %+v", got)
+}
+
+// 一个网关同时只服务一个绑定 —— 多个的话"消息该进哪个会话"就没有答案了
+func TestClaimAttachIsExclusive(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	first := gwAttach{Account: "a", Cwd: "/tmp/a", Pid: os.Getpid()}
+	if err := claimAttach("tg", first); err != nil {
+		t.Fatal(err)
+	}
+
+	// 另一个目录 / 另一个账号 / 后台挂载, 一律拒绝
+	for _, other := range []gwAttach{
+		{Account: "a", Cwd: "/tmp/other", Pid: os.Getppid()},
+		{Account: "b", Cwd: "/tmp/a", Pid: os.Getppid()},
+		{Account: "b", Cwd: "/tmp/b", Detached: true},
+	} {
+		err := claimAttach("tg", other)
+		if err == nil {
+			t.Errorf("%+v should have been refused", other)
+			continue
+		}
+		// 报错要说清楚占着的是谁, 否则用户不知道去关什么
+		if !strings.Contains(err.Error(), "/tmp/a") {
+			t.Errorf("error should name the existing binding, got: %v", err)
+		}
+	}
+	if got := liveAttach("tg"); len(got) != 1 {
+		t.Errorf("still expected exactly one binding, got %d", len(got))
+	}
+}
+
+// 后台绑定被占用时, 提示要给出放掉它的办法
+func TestClaimAttachHintsHowToRelease(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	claimAttach("tg", gwAttach{Account: "a", Cwd: "/tmp/bg", Detached: true})
+	err := claimAttach("tg", gwAttach{Account: "a", Cwd: "/tmp/x", Pid: os.Getpid()})
+	if err == nil {
+		t.Fatal("expected a refusal")
+	}
+	if !strings.Contains(err.Error(), "gw down tg") {
+		t.Errorf("a background binding should be released with gw down, got: %v", err)
 	}
 }
 
@@ -341,7 +381,7 @@ func newTestDaemon(t *testing.T, c *gwCreds) (*gwDaemon, *fakeProvider) {
 func TestHandleRejectsUnauthorizedChat(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"SHOULD NOT RUN","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
+	claimAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"trusted"}})
 	d.handle(gwMsg{ChatID: "stranger", Text: "rm -rf /"})
@@ -353,7 +393,7 @@ func TestHandleRejectsUnauthorizedChat(t *testing.T) {
 func TestHandlePrefixGate(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"ran","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
+	claimAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}, Prefix: "cc"})
 	d.handle(gwMsg{ChatID: "me", Text: "just a personal note"})
@@ -379,7 +419,7 @@ func TestHandleWithNoLiveSessionTellsUser(t *testing.T) {
 func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"hi there","session_id":"sid-9"}'`)
-	addAttach("tg", gwAttach{Account: "acct", Cwd: dir, Pid: os.Getpid()})
+	claimAttach("tg", gwAttach{Account: "acct", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 	d.handle(gwMsg{ChatID: "me", Text: "hello"})
@@ -387,7 +427,7 @@ func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
 	if got := p.text(); !strings.Contains(got, "hi there") {
 		t.Errorf("reply not delivered: %q", got)
 	}
-	at, _, ok := d.targetFor("me")
+	at, ok := d.target()
 	if !ok {
 		t.Fatal("expected a live target")
 	}
@@ -396,33 +436,20 @@ func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
 	}
 }
 
-func TestCommandsTargetsUseAndNew(t *testing.T) {
+func TestCommandsTargetsAndNew(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
-	stubClaude(t, `printf '{"type":"result","result":"ok","session_id":"sid-1"}'`)
-	one, two := t.TempDir(), t.TempDir()
-	// 两个挂载点都得"活着", 用本进程 pid 不行(会被同 pid 覆盖), 所以直接写文件
-	writeAttach("tg", []gwAttach{
-		{Account: "one", Cwd: one, Pid: os.Getpid()},
-		{Account: "two", Cwd: two, Pid: os.Getppid()},
-	})
+	dir := stubClaude(t, `printf '{"type":"result","result":"ok","session_id":"sid-1"}'`)
+	claimAttach("tg", gwAttach{Account: "one", Cwd: dir, Pid: os.Getpid()})
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 
 	d.handle(gwMsg{ChatID: "me", Text: "/targets"})
-	if got := p.text(); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
-		t.Errorf("/targets should list both, got %q", got)
+	if got := p.text(); !strings.Contains(got, "one") || !strings.Contains(got, dir) {
+		t.Errorf("/targets should name the binding, got %q", got)
 	}
-	// 默认路由到最近挂上的那个
-	at, _, _ := d.targetFor("me")
-	if at.Account != "two" {
-		t.Errorf("default target = %q, want the most recent (two)", at.Account)
-	}
-	d.handle(gwMsg{ChatID: "me", Text: "/use 1"})
-	if at, _, _ := d.targetFor("me"); at.Account != "one" {
-		t.Errorf("after /use 1 target = %q, want one", at.Account)
-	}
-	// /new 清掉该 chat 在当前目标上的会话
+
+	// /new 清掉该 chat 在当前绑定上的会话
 	d.handle(gwMsg{ChatID: "me", Text: "talk"})
-	at, _, _ = d.targetFor("me")
+	at, _ := d.target()
 	if d.state.Sessions[d.sessKey("me", at)] == "" {
 		t.Fatal("expected a session to be recorded")
 	}
@@ -436,7 +463,7 @@ func TestCommandsTargetsUseAndNew(t *testing.T) {
 func TestUnknownSlashCommandGoesToClaude(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"claude saw it","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
+	claimAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 	d.handle(gwMsg{ChatID: "me", Text: "/compact"})
 	if got := p.text(); !strings.Contains(got, "claude saw it") {
@@ -548,66 +575,6 @@ func TestProxyHintSilentWithoutEnvProxy(t *testing.T) {
 
 // ---------- 后台模式 ----------
 
-// 后台挂载点不绑进程 —— 只有 cc2 gw down 能摘掉它
-func TestDetachedAttachStaysAlive(t *testing.T) {
-	t.Setenv("CMA_HOME", t.TempDir())
-	bg := gwAttach{Account: "a", Cwd: "/p/bg", Pid: 0, Detached: true}
-	dead := gwAttach{Account: "b", Cwd: "/p/dead", Pid: deadPid}
-	addAttach("tg", bg)
-	addAttach("tg", dead)
-
-	live := pruneAttach("tg")
-	if len(live) != 1 || !live[0].Detached {
-		t.Fatalf("only the background attachment should survive, got %+v", live)
-	}
-	// 守护进程靠这个判断要不要退出; 后台挂载点必须让它继续跑
-	if !live[0].alive() {
-		t.Error("a detached attachment must count as alive")
-	}
-}
-
-// 同一账号+目录重复 gw up 不该堆出多份
-func TestDetachedAttachDedupesByKeyNotPid(t *testing.T) {
-	t.Setenv("CMA_HOME", t.TempDir())
-	for i := 0; i < 3; i++ {
-		addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Detached: true})
-	}
-	if got := liveAttach("tg"); len(got) != 1 {
-		t.Errorf("repeated gw up should collapse, got %d", len(got))
-	}
-	// 不同目录是不同的挂载点
-	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/y", Detached: true})
-	if got := liveAttach("tg"); len(got) != 2 {
-		t.Errorf("a different dir is a different attachment, got %d", len(got))
-	}
-	// 会话挂载点(有 pid)与后台挂载点互不吞并
-	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Pid: os.Getpid()})
-	if got := liveAttach("tg"); len(got) != 3 {
-		t.Errorf("session and background attachments must coexist, got %d", len(got))
-	}
-}
-
-func TestRemoveDetached(t *testing.T) {
-	t.Setenv("CMA_HOME", t.TempDir())
-	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Detached: true})
-	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/y", Detached: true})
-	session := gwAttach{Account: "a", Cwd: "/p/z", Pid: os.Getpid()}
-	addAttach("tg", session)
-
-	// 指定 key 只摘那一个
-	if n := removeDetached("tg", "a|/p/x"); n != 1 {
-		t.Errorf("removed %d, want 1", n)
-	}
-	// 不带 key 摘掉全部后台的, 但不能碰会话挂载点
-	if n := removeDetached("tg", ""); n != 1 {
-		t.Errorf("removed %d, want the remaining background one", n)
-	}
-	left := liveAttach("tg")
-	if len(left) != 1 || left[0].Detached {
-		t.Errorf("gw down must not touch live session attachments, left %+v", left)
-	}
-}
-
 func TestResolveAccount(t *testing.T) {
 	home := t.TempDir()
 	t.Setenv("CMA_HOME", home)
@@ -632,5 +599,49 @@ func TestResolveAccount(t *testing.T) {
 	writeActive("")
 	if name, _ := resolveAccount(""); name != "default" {
 		t.Errorf("no active account should fall back to default, got %q", name)
+	}
+}
+
+// 后台挂载点不绑进程 —— 只有 cc2 gw down 能摘掉它
+func TestDetachedAttachStaysAlive(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	bg := gwAttach{Account: "a", Cwd: "/p/bg", Detached: true}
+	if err := claimAttach("tg", bg); err != nil {
+		t.Fatal(err)
+	}
+	live := pruneAttach("tg")
+	if len(live) != 1 || !live[0].Detached {
+		t.Fatalf("the background attachment should survive, got %+v", live)
+	}
+	// 守护进程靠这个判断要不要退出; 后台挂载点必须让它继续跑
+	if !live[0].alive() {
+		t.Error("a detached attachment must count as alive")
+	}
+	// 重复 gw up 同一账号+目录不该堆叠
+	if err := claimAttach("tg", bg); err != nil {
+		t.Errorf("repeating gw up should be idempotent: %v", err)
+	}
+	if got := liveAttach("tg"); len(got) != 1 {
+		t.Errorf("still expected one attachment, got %d", len(got))
+	}
+}
+
+func TestRemoveDetached(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	claimAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Detached: true})
+	if n := removeDetached("tg", "a|/p/x"); n != 1 {
+		t.Errorf("removed %d, want 1", n)
+	}
+	if got := liveAttach("tg"); len(got) != 0 {
+		t.Errorf("gw down should leave nothing bound, got %+v", got)
+	}
+	// 会话挂载点不该被 gw down 误伤
+	session := gwAttach{Account: "a", Cwd: "/p/z", Pid: os.Getpid()}
+	claimAttach("tg", session)
+	if n := removeDetached("tg", ""); n != 0 {
+		t.Errorf("gw down removed %d session attachments, want 0", n)
+	}
+	if got := liveAttach("tg"); len(got) != 1 {
+		t.Errorf("session attachment should still be bound, got %+v", got)
 	}
 }

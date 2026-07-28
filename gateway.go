@@ -30,7 +30,6 @@ import (
 	"os/exec"
 	"os/signal"
 	"path/filepath"
-	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -353,23 +352,53 @@ func liveAttach(kind string) []gwAttach {
 	return out
 }
 
-func addAttach(kind string, a gwAttach) {
+// isSame 判断是不是同一个挂载点(重复注册而非新绑定):
+// 会话挂载点看 pid, 后台挂载点看"账号+目录"。
+func (a gwAttach) isSame(x gwAttach) bool {
+	if a.Detached != x.Detached {
+		return false
+	}
+	if a.Detached {
+		return a.key() == x.key()
+	}
+	return a.Pid == x.Pid
+}
+
+// describe 给出一句人能看懂的"它绑在哪"。
+func (a gwAttach) describe() string {
+	if a.Detached {
+		return fmt.Sprintf(L("background, account %s, dir %s", "后台, 账号 %s, 目录 %s"), a.Account, a.Cwd)
+	}
+	return fmt.Sprintf(L("account %s, dir %s (pid %d)", "账号 %s, 目录 %s (pid %d)"), a.Account, a.Cwd, a.Pid)
+}
+
+// claimAttach 独占地把一个挂载点绑到该网关上。
+//
+// 一个网关同时只服务一个绑定。允许多个的话, "这条消息该进哪个会话"就成了一个
+// 需要用户自己维护的路由问题 —— 而且同账号同目录的两个会话根本无从区分。
+// 宁可在这里直接失败, 让人先把旧的放掉。
+func claimAttach(kind string, a gwAttach) error {
+	var err error
 	withGwLock(kind, func() {
 		list := liveAttach(kind)
 		for i, x := range list {
-			// 会话挂载点按 pid 去重; 后台挂载点没有 pid, 按"账号+目录"去重
-			same := x.Pid == a.Pid && !a.Detached && !x.Detached
-			if a.Detached && x.Detached && x.key() == a.key() {
-				same = true
-			}
-			if same {
-				list[i] = a
+			if a.isSame(x) {
+				list[i] = a // 同一个挂载点重新注册: 刷新它, 不是再加一条
 				writeAttach(kind, list)
 				return
 			}
+			hint := L("quit that session first", "先退出那个会话")
+			if x.Detached {
+				hint = fmt.Sprintf("cc2 gw down %s", kind)
+			}
+			err = fmt.Errorf(L("the %s gateway is already bound to %s — one gateway serves one session at a time (%s)",
+				"%s 网关已经绑在 %s —— 一个网关同时只服务一个会话 (%s)"),
+				gwProviderOf(kind).Name(), x.describe(), hint)
+			return
 		}
 		writeAttach(kind, append(list, a))
 	})
+	return err
 }
 
 // removeDetached 摘掉后台挂载点; key 为空表示该网关下的全部。
@@ -403,11 +432,10 @@ func pruneAttach(kind string) []gwAttach {
 
 type gwState struct {
 	Sessions map[string]string `json:"sessions"` // chatID|attachKey -> claude session id
-	Targets  map[string]string `json:"targets"`  // chatID -> attachKey
 }
 
 func loadGwState(kind string) *gwState {
-	s := &gwState{Sessions: map[string]string{}, Targets: map[string]string{}}
+	s := &gwState{Sessions: map[string]string{}}
 	b, err := os.ReadFile(gwStatePath(kind))
 	if err != nil {
 		return s
@@ -415,9 +443,6 @@ func loadGwState(kind string) *gwState {
 	json.Unmarshal(b, s)
 	if s.Sessions == nil {
 		s.Sessions = map[string]string{}
-	}
-	if s.Targets == nil {
-		s.Targets = map[string]string{}
 	}
 	return s
 }
@@ -578,7 +603,9 @@ func gwAttachAll(kinds []string, creds map[string]*gwCreds, account, configDir s
 	}
 	for _, k := range kinds {
 		p := gwProviderOf(k)
-		addAttach(k, at)
+		if err := claimAttach(k, at); err != nil {
+			die("%v", err)
+		}
 		if err := gwEnsureDaemon(k); err != nil {
 			// 挂载点已写下, 但守护进程没起来 -> 这是"接入失败", 按硬门槛处理
 			die(L("failed to start the %s gateway: %v", "启动 %s 网关失败: %v"), p.Name(), err)
@@ -801,22 +828,14 @@ func (d *gwDaemon) send(chat, text string) {
 	}
 }
 
-// 当前 chat 的目标挂载点
-func (d *gwDaemon) targetFor(chat string) (gwAttach, []gwAttach, bool) {
+// 当前绑定。一个网关只服务一个, 所以不存在"该进哪个会话"的选择。
+func (d *gwDaemon) target() (gwAttach, bool) {
 	// 这里只读: 清理由巡检 goroutine 定期做, 每条消息都重写一遍挂载点文件不划算
 	live := liveAttach(d.kind)
 	if len(live) == 0 {
-		return gwAttach{}, nil, false
+		return gwAttach{}, false
 	}
-	d.mu.Lock()
-	want := d.state.Targets[chat]
-	d.mu.Unlock()
-	for _, a := range live {
-		if a.key() == want {
-			return a, live, true
-		}
-	}
-	return live[len(live)-1], live, true // 默认最近挂上的那个
+	return live[0], true
 }
 
 func (d *gwDaemon) sessKey(chat string, a gwAttach) string { return chat + "|" + a.key() }
@@ -844,8 +863,8 @@ func (d *gwDaemon) handle(m gwMsg) {
 		}
 	}
 
-	at, live, ok := d.targetFor(m.ChatID)
-	if strings.HasPrefix(text, "/") && d.command(m.ChatID, text, at, live, ok) {
+	at, ok := d.target()
+	if strings.HasPrefix(text, "/") && d.command(m.ChatID, text, at, ok) {
 		return
 	}
 	if !ok {
@@ -944,7 +963,7 @@ func (d *gwDaemon) sendFiles(chat string, paths []string) {
 }
 
 // command 处理 /开头的控制命令; 返回 true 表示已消费, 不再当作提示词。
-func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok bool) bool {
+func (d *gwDaemon) command(chat, text string, at gwAttach, ok bool) bool {
 	fields := strings.Fields(text)
 	cmd := strings.ToLower(strings.TrimPrefix(fields[0], "/"))
 	if i := strings.IndexByte(cmd, '@'); i >= 0 { // tg 群里是 /cmd@botname
@@ -954,8 +973,7 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 	case "help", "start":
 		d.send(chat, L(
 			"cc2 gateway — talk to Claude Code from chat.\n\n"+
-				"/targets       list live cc2 sessions\n"+
-				"/use <n>       route this chat to session n\n"+
+				"/targets       what this gateway is bound to\n"+
 				"/status        current account / dir / session\n"+
 				"/new           start a fresh Claude conversation\n"+
 				"/session       how to continue this chat in a terminal\n"+
@@ -967,8 +985,7 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 				"/help          this message\n\n"+
 				"Anything else is sent to Claude as a prompt.",
 			"cc2 网关 —— 在聊天里驱动 Claude Code。\n\n"+
-				"/targets       列出活着的 cc2 会话\n"+
-				"/use <n>       把本对话切到第 n 个会话\n"+
+				"/targets       这个网关当前绑在哪\n"+
 				"/status        当前账号 / 目录 / 会话\n"+
 				"/new           另起一段全新的 Claude 对话\n"+
 				"/session       如何在终端里接着聊这段对话\n"+
@@ -984,39 +1001,12 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 		d.send(chat, fmt.Sprintf(L("chat id: %s\nallowlisted: %v", "chat id: %s\n在白名单: %v"),
 			chat, d.creds.allows(chat)))
 		return true
-	case "targets":
+	case "targets", "bound":
 		if !ok {
-			d.send(chat, L("(no live cc2 session)", "(没有活着的 cc2 会话)"))
+			d.send(chat, L("(nothing bound to this gateway)", "(这个网关上没有绑定)"))
 			return true
 		}
-		var b strings.Builder
-		b.WriteString(L("live cc2 sessions:\n", "活着的 cc2 会话:\n"))
-		for i, a := range live {
-			mark := " "
-			if a.key() == at.key() {
-				mark = "*"
-			}
-			fmt.Fprintf(&b, "%s %d) %s  %s  (pid %d)\n", mark, i+1, a.Account, a.Cwd, a.Pid)
-		}
-		b.WriteString(L("* = current;  /use <n> to switch", "* = 当前;  /use <n> 切换"))
-		d.send(chat, b.String())
-		return true
-	case "use":
-		if !ok || len(fields) < 2 {
-			d.send(chat, L("usage: /use <n>  (see /targets)", "用法: /use <n>  (见 /targets)"))
-			return true
-		}
-		n, err := strconv.Atoi(fields[1])
-		if err != nil || n < 1 || n > len(live) {
-			d.send(chat, L("no such target; see /targets", "没这个目标; 见 /targets"))
-			return true
-		}
-		pick := live[n-1]
-		d.mu.Lock()
-		d.state.Targets[chat] = pick.key()
-		d.state.save(d.kind)
-		d.mu.Unlock()
-		d.send(chat, fmt.Sprintf(L("switched to: %s  %s", "已切到: %s  %s"), pick.Account, pick.Cwd))
+		d.send(chat, fmt.Sprintf(L("bound to: %s", "当前绑定: %s"), at.describe()))
 		return true
 	case "status":
 		if !ok {
@@ -1100,12 +1090,6 @@ func (d *gwDaemon) pruneState(live map[string]bool) {
 	for k := range d.state.Sessions {
 		if _, rest, ok := strings.Cut(k, "|"); ok && !live[rest] {
 			delete(d.state.Sessions, k)
-			changed = true
-		}
-	}
-	for chat, key := range d.state.Targets {
-		if !live[key] {
-			delete(d.state.Targets, chat)
 			changed = true
 		}
 	}
@@ -1587,7 +1571,9 @@ func gwUp(args []string) {
 		Started:   time.Now().Format(time.RFC3339),
 		Detached:  true,
 	}
-	addAttach(kind, at)
+	if err := claimAttach(kind, at); err != nil {
+		die("%v", err)
+	}
 	if err := gwEnsureDaemon(kind); err != nil {
 		removeDetached(kind, at.key())
 		die(L("failed to start the %s gateway: %v", "启动 %s 网关失败: %v"), gwProviderOf(kind).Name(), err)
