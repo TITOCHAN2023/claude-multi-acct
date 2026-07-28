@@ -161,6 +161,8 @@ cc2 set <账号|default> rc   on|off   # rc   = --remote-control
 ## 会话监控 / 自动切换（sessions / watch）
 
 ### `cc2 sessions` — 看所有正在使用的 claude session
+末尾还会列出**聊天网关的挂载点**，区分「会话内」（消息进那个活着的 claude 会话）与「后台」（headless，不需要终端）。后台的没有 claude 进程，上面那张进程表看不到它们，但它们确实在服务消息。
+
 枚举正在运行的 claude 进程（= 已加载的活跃 session，不含未加载的），显示每个的 **账号 / 项目 / 标题(最近用户请求) / 忙闲 / 活动时间**：
 
 ```
@@ -199,6 +201,16 @@ cc2 work2 tg feishu -c   # 可以同时挂多个；后面的参数原样透传�
 cc2 next ws              # 轮询启动同理
 ```
 
+也可以**完全不开终端**，让网关在后台跑：
+
+```bash
+cc2 gw up tg --account work2 --dir ~/proj   # 后台跑，不占终端
+cc2 sessions                                # 看后台有几个在跑
+cc2 gw down tg                              # 停掉
+```
+
+两种形态互补：**有终端会话时**消息直接进那个会话（带完整上下文）；**后台模式**下走 headless，人不在电脑前也能用。挂载点全没了守护进程会自行收工。
+
 **网关必须提前登录好，否则不允许启动**——`cc2 <账号> tg` 会先做活体校验（真的去平台换一次 token / 查一次配对状态），凭证缺失、失效或白名单为空一律直接退出，**不回落**。这一点和"账号解析失败就垫底"的规则不同：网关是你显式要求接入的，静默降级成"没接上"比报错更糟。
 
 ### 三种网关
@@ -224,7 +236,10 @@ cc2 gw login ws                       # 打印二维码，手机扫；白名单�
 cc2 gw login feishu                   # 输 app_id / app_secret → 私聊机器人完成配对
 cc2 gw login ws --relogin             # 丢掉旧设备会话，重新扫码
 
+cc2 gw up tg [--account <账号>] [--dir <目录>]   # 后台跑，不用开终端
+cc2 gw down tg [--account <账号>] [--dir <目录>] # 停掉后台的
 cc2 gw ls                             # 一览：登录态 / 守护进程 / 已挂载的会话
+cc2 sessions                          # 含"聊天网关"一节：哪些是会话内、哪些在后台
 cc2 gw test [网关]                    # 拿存下来的凭证再向平台校验一次
 cc2 gw allow tg <chat-id>             # 手工加白名单
 cc2 gw deny  tg <chat-id>

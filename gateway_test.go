@@ -539,3 +539,92 @@ func TestProxyHintSilentWithoutEnvProxy(t *testing.T) {
 		t.Errorf("no env proxy -> no hint, got %q", h)
 	}
 }
+
+// ---------- 后台模式 ----------
+
+// 后台挂载点不绑进程 —— 只有 cc2 gw down 能摘掉它
+func TestDetachedAttachStaysAlive(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	bg := gwAttach{Account: "a", Cwd: "/p/bg", Pid: 0, Detached: true}
+	dead := gwAttach{Account: "b", Cwd: "/p/dead", Pid: deadPid}
+	addAttach("tg", bg)
+	addAttach("tg", dead)
+
+	live := pruneAttach("tg")
+	if len(live) != 1 || !live[0].Detached {
+		t.Fatalf("only the background attachment should survive, got %+v", live)
+	}
+	// 守护进程靠这个判断要不要退出; 后台挂载点必须让它继续跑
+	if !live[0].alive() {
+		t.Error("a detached attachment must count as alive")
+	}
+}
+
+// 同一账号+目录重复 gw up 不该堆出多份
+func TestDetachedAttachDedupesByKeyNotPid(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	for i := 0; i < 3; i++ {
+		addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Detached: true})
+	}
+	if got := liveAttach("tg"); len(got) != 1 {
+		t.Errorf("repeated gw up should collapse, got %d", len(got))
+	}
+	// 不同目录是不同的挂载点
+	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/y", Detached: true})
+	if got := liveAttach("tg"); len(got) != 2 {
+		t.Errorf("a different dir is a different attachment, got %d", len(got))
+	}
+	// 会话挂载点(有 pid)与后台挂载点互不吞并
+	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Pid: os.Getpid()})
+	if got := liveAttach("tg"); len(got) != 3 {
+		t.Errorf("session and background attachments must coexist, got %d", len(got))
+	}
+}
+
+func TestRemoveDetached(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/x", Detached: true})
+	addAttach("tg", gwAttach{Account: "a", Cwd: "/p/y", Detached: true})
+	session := gwAttach{Account: "a", Cwd: "/p/z", Pid: os.Getpid()}
+	addAttach("tg", session)
+
+	// 指定 key 只摘那一个
+	if n := removeDetached("tg", "a|/p/x"); n != 1 {
+		t.Errorf("removed %d, want 1", n)
+	}
+	// 不带 key 摘掉全部后台的, 但不能碰会话挂载点
+	if n := removeDetached("tg", ""); n != 1 {
+		t.Errorf("removed %d, want the remaining background one", n)
+	}
+	left := liveAttach("tg")
+	if len(left) != 1 || left[0].Detached {
+		t.Errorf("gw down must not touch live session attachments, left %+v", left)
+	}
+}
+
+func TestResolveAccount(t *testing.T) {
+	home := t.TempDir()
+	t.Setenv("CMA_HOME", home)
+
+	// 显式指定不存在的账号要报错, 而不是悄悄用垫底的
+	name, cfg, flag := resolveAccount("default")
+	if name != "default" || cfg != "" || flag != home {
+		t.Errorf("default account = (%q,%q,%q)", name, cfg, flag)
+	}
+
+	os.MkdirAll(filepath.Join(home, "work2"), 0o755)
+	name, cfg, flag = resolveAccount("work2")
+	if name != "work2" || cfg != accountDir("work2") || flag != accountDir("work2") {
+		t.Errorf("named account = (%q,%q,%q)", name, cfg, flag)
+	}
+
+	// 省略时优先跟随当前默认槽位
+	writeActive("work2")
+	if name, _, _ := resolveAccount(""); name != "work2" {
+		t.Errorf("empty should follow the active account, got %q", name)
+	}
+	writeActive("")
+	if name, _, _ := resolveAccount(""); name != "default" {
+		t.Errorf("no active account should fall back to default, got %q", name)
+	}
+}

@@ -283,13 +283,15 @@ type gwAttach struct {
 	ConfigDir string `json:"config_dir"` // 传给 claude 的 CLAUDE_CONFIG_DIR ("" = 默认账号)
 	FlagDir   string `json:"flag_dir"`   // 启动开关标记所在目录
 	Cwd       string `json:"cwd"`
-	Pid       int    `json:"pid"` // 被 exec 成 claude 的那个 pid
+	Pid       int    `json:"pid"` // 被 exec 成 claude 的那个 pid; 后台挂载点为 0
 	Started   string `json:"started"`
+	Detached  bool   `json:"detached,omitempty"` // cc2 gw up 挂上的, 不绑任何会话
 }
 
 func (a gwAttach) key() string { return a.Account + "|" + a.Cwd }
 
-func (a gwAttach) alive() bool { return processAlive(a.Pid) }
+// 后台挂载点不绑进程, 只有 cc2 gw down 能摘掉它
+func (a gwAttach) alive() bool { return a.Detached || processAlive(a.Pid) }
 
 // 文件锁: 多个 cc2 可能同时注册挂载点
 func withGwLock(kind string, fn func()) {
@@ -345,8 +347,13 @@ func liveAttach(kind string) []gwAttach {
 func addAttach(kind string, a gwAttach) {
 	withGwLock(kind, func() {
 		list := liveAttach(kind)
-		for i, x := range list { // 同一 pid 覆盖
-			if x.Pid == a.Pid {
+		for i, x := range list {
+			// 会话挂载点按 pid 去重; 后台挂载点没有 pid, 按"账号+目录"去重
+			same := x.Pid == a.Pid && !a.Detached && !x.Detached
+			if a.Detached && x.Detached && x.key() == a.key() {
+				same = true
+			}
+			if same {
 				list[i] = a
 				writeAttach(kind, list)
 				return
@@ -354,6 +361,24 @@ func addAttach(kind string, a gwAttach) {
 		}
 		writeAttach(kind, append(list, a))
 	})
+}
+
+// removeDetached 摘掉后台挂载点; key 为空表示该网关下的全部。
+// 返回被摘掉的数量。
+func removeDetached(kind, key string) int {
+	n := 0
+	withGwLock(kind, func() {
+		var keep []gwAttach
+		for _, a := range liveAttach(kind) {
+			if a.Detached && (key == "" || a.key() == key) {
+				n++
+				continue
+			}
+			keep = append(keep, a)
+		}
+		writeAttach(kind, keep)
+	})
+	return n
 }
 
 func pruneAttach(kind string) []gwAttach {
@@ -1207,6 +1232,10 @@ func cmdGw(args []string) {
 			die(L("unknown gateway %q", "未知网关 %q"), rest[0])
 		}
 		gwServe(k)
+	case "up", "start":
+		gwUp(rest)
+	case "down":
+		gwDown(rest)
 	case "stop":
 		gwStop(rest)
 	case "log", "logs":
@@ -1540,6 +1569,95 @@ func gwMode(args []string) {
 	fmt.Println(modeHint(m))
 }
 
+// resolveAccount 把 --account 解析成 (展示名, configDir, flagDir)。
+// 省略时优先用当前默认槽位对应的账号, 再退到垫底账号。
+func resolveAccount(name string) (string, string, string) {
+	if name == "" {
+		if a := readActive(); a != "" && isDir(accountDir(a)) {
+			name = a
+		}
+	}
+	if name == "" || name == "default" {
+		return "default", "", cmaHome()
+	}
+	dir := accountDir(name)
+	if !isDir(dir) {
+		die(L("account '%s' does not exist", "账号 '%s' 不存在"), name)
+	}
+	return name, dir, dir
+}
+
+// cc2 gw up <网关> [--account <账号>] [--dir <目录>]
+//
+// 后台跑网关, 不开终端会话 —— 人不在电脑前时用。消息走 headless: 在指定账号与
+// 目录下另开一段对话回答。挂载点不绑任何进程, 要 cc2 gw down 才摘。
+func gwUp(args []string) {
+	kind, opt, _ := gwMustKind(args,
+		L("usage: cc2 gw up <tg|ws|feishu> [--account <name>] [--dir <path>]",
+			"用法: cc2 gw up <tg|ws|feishu> [--account <账号>] [--dir <目录>]"))
+	if err := gwPreflight([]string{kind}); err != nil {
+		die("%v", err)
+	}
+	account, configDir, flagDir := resolveAccount(opt["account"])
+	dir := opt["dir"]
+	if dir == "" {
+		dir, _ = os.Getwd()
+	}
+	abs, err := filepath.Abs(dir)
+	if err != nil || !isDir(abs) {
+		die(L("no such directory: %s", "目录不存在: %s"), dir)
+	}
+
+	at := gwAttach{
+		Account:   account,
+		ConfigDir: configDir,
+		FlagDir:   flagDir,
+		Cwd:       abs,
+		Started:   time.Now().Format(time.RFC3339),
+		Detached:  true,
+	}
+	addAttach(kind, at)
+	if err := gwEnsureDaemon(kind); err != nil {
+		removeDetached(kind, at.key())
+		die(L("failed to start the %s gateway: %v", "启动 %s 网关失败: %v"), gwProviderOf(kind).Name(), err)
+	}
+	p := gwProviderOf(kind)
+	fmt.Printf(L("▶ %s gateway running in the background — account %s, dir %s\n",
+		"▶ %s 网关已在后台运行 —— 账号 %s, 目录 %s\n"), p.Name(), account, abs)
+	fmt.Println(L("  chat goes to a headless session (no terminal needed). Stop it with: cc2 gw down "+kind,
+		"  聊天走 headless 会话(不需要终端)。停止: cc2 gw down "+kind))
+	fmt.Println(L("  see what's running:  cc2 sessions", "  看后台在跑什么:  cc2 sessions"))
+}
+
+// cc2 gw down <网关> [--account <账号>] [--dir <目录>]
+func gwDown(args []string) {
+	kind, opt, _ := gwMustKind(args,
+		L("usage: cc2 gw down <tg|ws|feishu> [--account <name>] [--dir <path>]",
+			"用法: cc2 gw down <tg|ws|feishu> [--account <账号>] [--dir <目录>]"))
+	key := ""
+	if opt["account"] != "" || opt["dir"] != "" {
+		account, _, _ := resolveAccount(opt["account"])
+		dir := opt["dir"]
+		if dir == "" {
+			dir, _ = os.Getwd()
+		}
+		abs, _ := filepath.Abs(dir)
+		key = account + "|" + abs
+	}
+	n := removeDetached(kind, key)
+	if n == 0 {
+		fmt.Printf(L("no background %s gateway was running.\n", "没有在后台运行的 %s 网关。\n"),
+			gwProviderOf(kind).Name())
+		return
+	}
+	fmt.Printf(L("stopped %d background %s gateway attachment(s).\n",
+		"已停止 %d 个后台 %s 网关挂载点。\n"), n, gwProviderOf(kind).Name())
+	// 没有别的挂载点了, 守护进程会在下一次巡检时自行收工
+	if len(liveAttach(kind)) == 0 {
+		fmt.Println(L("  the daemon will shut itself down shortly.", "  守护进程稍后会自行退出。"))
+	}
+}
+
 func gwPair(args []string) {
 	kind, _, _ := gwMustKind(args, L("usage: cc2 gw pair <tg|ws|feishu>", "用法: cc2 gw pair <tg|ws|feishu>"))
 	c, err := loadCreds(kind)
@@ -1644,7 +1762,11 @@ func gwLs() {
 		}
 		var sess []string
 		for _, a := range liveAttach(k) {
-			sess = append(sess, a.Account+":"+filepath.Base(a.Cwd))
+			label := a.Account + ":" + filepath.Base(a.Cwd)
+			if a.Detached {
+				label += "(bg)"
+			}
+			sess = append(sess, label)
 		}
 		s := strings.Join(sess, " ")
 		if s == "" {
@@ -1722,6 +1844,11 @@ func gwHelp() {
   cc2 gw reply  <kind> --chat <id> <text>
                                    send a reply to a chat (Claude calls this from a session)
   cc2 gw log   <kind>              tail the daemon log
+  cc2 gw up   <kind> [--account <name>] [--dir <path>]
+                                   run the gateway in the BACKGROUND — no terminal
+                                   session needed; chat goes to a headless session
+  cc2 gw down <kind> [--account <name>] [--dir <path>]
+                                   stop a background gateway
   cc2 gw stop  [kind]              stop the gateway daemon(s)
   cc2 gw logout <kind>             delete stored credentials
 
@@ -1765,6 +1892,10 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
   cc2 gw reply  <网关> --chat <id> <文本>
                                    把回复发回聊天 (会话里的 Claude 调用它)
   cc2 gw log   <网关>              查看守护进程日志
+  cc2 gw up   <网关> [--account <账号>] [--dir <目录>]
+                                 后台跑网关 —— 不用开终端会话; 聊天走 headless
+  cc2 gw down <网关> [--account <账号>] [--dir <目录>]
+                                 停掉后台网关
   cc2 gw stop  [网关]              停止网关守护进程
   cc2 gw logout <网关>             删除已存凭证
 

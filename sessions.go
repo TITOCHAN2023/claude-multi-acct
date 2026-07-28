@@ -205,6 +205,7 @@ func cmdSessions() {
 	ss := gatherSessions()
 	if len(ss) == 0 {
 		fmt.Println(L("No claude session is currently in use.", "当前没有正在使用的 claude session。"))
+		printGatewaySessions()
 		return
 	}
 	fmt.Printf(L("In-use claude sessions (%d):\n", "正在使用的 claude session (%d 个):\n"), len(ss))
@@ -237,6 +238,52 @@ func cmdSessions() {
 	}
 	fmt.Println(L("  ●busy=activity within 90s (approx)  ○idle=waiting; account 'default' means no CLAUDE_CONFIG_DIR",
 		"  ●忙=90秒内有活动(近似)  ○闲=空闲等待; 账号为默认(垫底)表示未设 CLAUDE_CONFIG_DIR"))
+	printGatewaySessions()
+}
+
+// printGatewaySessions 列出各网关上挂着的东西 —— 会话挂载点与后台挂载点。
+// 后台的没有 claude 进程, 上面那张表看不到它们, 但它们确实在服务消息。
+func printGatewaySessions() {
+	type row struct {
+		kind string
+		at   gwAttach
+	}
+	var rows []row
+	for _, k := range gwKinds {
+		for _, a := range liveAttach(k) {
+			rows = append(rows, row{k, a})
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	sort.Slice(rows, func(i, j int) bool {
+		if rows[i].kind != rows[j].kind {
+			return rows[i].kind < rows[j].kind
+		}
+		return rows[i].at.key() < rows[j].at.key()
+	})
+
+	fmt.Println()
+	fmt.Printf(L("Chat gateways (%d attachment(s)):\n", "聊天网关 (%d 个挂载点):\n"), len(rows))
+	pf := "  %s%s%s%s%s\n"
+	fmt.Printf(pf, pad(L("GATEWAY", "网关"), 12), pad(L("MODE", "方式"), 14),
+		pad(L("ACCOUNT", "账号"), 14), pad(L("PID", "PID"), 10), L("DIRECTORY", "目录"))
+	fmt.Println("  " + strings.Repeat("-", 96))
+	for _, r := range rows {
+		mode := L("session", "会话内")
+		pid := fmt.Sprintf("%d", r.at.Pid)
+		if r.at.Detached {
+			mode = L("background", "后台")
+			pid = "-"
+		}
+		fmt.Printf(pf, pad(gwProviderOf(r.kind).Name(), 12), pad(mode, 14),
+			pad(r.at.Account, 14), pad(pid, 10), r.at.Cwd)
+	}
+	fmt.Println(L("  session = chat lands in that live claude session;  background = headless, no terminal needed",
+		"  会话内 = 聊天直接进那个活着的 claude 会话;  后台 = headless, 不需要终端"))
+	fmt.Println(L("  cc2 gw up <kind> to run one in the background, cc2 gw down <kind> to stop it",
+		"  cc2 gw up <网关> 后台跑一个, cc2 gw down <网关> 停掉"))
 }
 
 func agoStr(d time.Duration) string {
