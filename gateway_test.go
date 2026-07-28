@@ -3,6 +3,7 @@ package main
 import (
 	"bufio"
 	"context"
+	"net/http"
 	"os"
 	"path/filepath"
 	"reflect"
@@ -467,5 +468,74 @@ func TestNewUUIDFormat(t *testing.T) {
 			t.Fatalf("duplicate uuid: %q", u)
 		}
 		seen[u] = true
+	}
+}
+
+// ---------- 代理 ----------
+
+func TestNormProxy(t *testing.T) {
+	for in, want := range map[string]string{
+		"direct": "direct", "off": "direct", "none": "direct", "DIRECT": "direct",
+		"": "", "env": "", "auto": "",
+		"http://p:8118":   "http://p:8118",
+		"socks5://p:1080": "socks5://p:1080",
+		"  http://p:1 ":   "http://p:1",
+	} {
+		if got := normProxy(in); got != want {
+			t.Errorf("normProxy(%q) = %q, want %q", in, got, want)
+		}
+	}
+}
+
+// "" -> 用默认 transport (读环境变量); direct -> 明确不走代理; url -> 走该代理
+func TestGwTransportHonoursSetting(t *testing.T) {
+	t.Setenv("HTTPS_PROXY", "http://relay.example:8118")
+	req, _ := http.NewRequest("GET", "https://web.whatsapp.com/ws/chat", nil)
+
+	if tr := gwTransport(&gwCreds{}); tr != nil {
+		t.Error("empty proxy setting should fall through to the default transport")
+	}
+
+	tr := gwTransport(&gwCreds{Proxy: "direct"})
+	if tr == nil || tr.Proxy != nil {
+		t.Fatal("direct should produce a transport with no proxy")
+	}
+
+	tr = gwTransport(&gwCreds{Proxy: "http://mine.example:3128"})
+	if tr == nil || tr.Proxy == nil {
+		t.Fatal("a proxy URL should produce a transport with a proxy")
+	}
+	u, err := tr.Proxy(req)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if u == nil || u.Host != "mine.example:3128" {
+		t.Errorf("proxy = %v, want mine.example:3128", u)
+	}
+}
+
+// 环境里有代理、网关又没显式设置时, 要提示怎么绕开 —— 连不上多半就是这个原因
+func TestProxyHint(t *testing.T) {
+	t.Setenv("https_proxy", "http://relay.example:8118")
+	t.Setenv("HTTPS_PROXY", "")
+	t.Setenv("all_proxy", "")
+	t.Setenv("ALL_PROXY", "")
+
+	hint := proxyHint(&gwCreds{Kind: "ws"})
+	if !strings.Contains(hint, "relay.example") || !strings.Contains(hint, "--proxy direct") {
+		t.Errorf("hint should name the proxy and the fix, got %q", hint)
+	}
+	// 已经显式设置过就别再唠叨
+	if h := proxyHint(&gwCreds{Kind: "ws", Proxy: "direct"}); h != "" {
+		t.Errorf("no hint expected once the proxy is set explicitly, got %q", h)
+	}
+}
+
+func TestProxyHintSilentWithoutEnvProxy(t *testing.T) {
+	for _, k := range []string{"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"} {
+		t.Setenv(k, "")
+	}
+	if h := proxyHint(&gwCreds{Kind: "tg"}); h != "" {
+		t.Errorf("no env proxy -> no hint, got %q", h)
 	}
 }

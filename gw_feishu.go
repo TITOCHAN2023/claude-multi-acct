@@ -41,6 +41,15 @@ func (fsProvider) MaxLen() int  { return 3000 }
 
 const fsBase = "https://open.feishu.cn/open-apis"
 
+// 飞书这边的代理设置由 fsApply 在每次登录/校验前装好 (SDK 的长连接读环境变量)
+var fsClient = &http.Client{Timeout: 15 * time.Second}
+
+// fsApply 把凭证里的代理设置套到本包的 HTTP 客户端上。
+// 注意: 长连接由官方 SDK 建立, 它只认环境变量, 所以 --proxy 只影响这里的 REST 调用。
+func fsApply(c *gwCreds) {
+	fsClient = gwHTTPClient(c, 15*time.Second)
+}
+
 // ---------- tenant_access_token (带过期缓存) ----------
 
 var (
@@ -99,7 +108,7 @@ func fsGet(url, token string, out any) error {
 }
 
 func fsDo(req *http.Request, out any) error {
-	resp, err := (&http.Client{Timeout: 15 * time.Second}).Do(req)
+	resp, err := fsClient.Do(req)
 	if err != nil {
 		return err
 	}
@@ -143,9 +152,10 @@ func (fsProvider) Verify(c *gwCreds) (string, error) {
 	if c.field("app_id") == "" || c.field("app_secret") == "" {
 		return "", fmt.Errorf("%s", L("no app id / app secret stored", "没有存下 app id / app secret"))
 	}
+	fsApply(c)
 	tok, err := fsToken(c)
 	if err != nil {
-		return "", err
+		return "", fmt.Errorf("%v%s", err, proxyHint(c))
 	}
 	var r struct {
 		Code int    `json:"code"`

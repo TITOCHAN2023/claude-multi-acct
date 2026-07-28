@@ -24,6 +24,8 @@ import (
 	"encoding/json"
 	"errors"
 	"fmt"
+	"net/http"
+	"net/url"
 	"os"
 	"os/exec"
 	"os/signal"
@@ -65,7 +67,67 @@ type gwCreds struct {
 	Allowed   []string          `json:"allowed"`             // 白名单: 只有这些 chat 能驱动 claude
 	Prefix    string            `json:"prefix,omitempty"`    // 非空时只处理以它开头的消息
 	Verbosity string            `json:"verbosity,omitempty"` // quiet / steps / full, 见 gw_stream.go
+	Proxy     string            `json:"proxy,omitempty"`     // "" 跟随环境变量 / "direct" 直连 / 代理 URL
 	CreatedAt string            `json:"created_at"`
+}
+
+// normProxy 归一化代理设置。
+//
+//	""        跟随 https_proxy 等环境变量 (Go 的默认行为)
+//	"direct"  显式绕开代理
+//	<url>     指定代理 (http:// 或 socks5://)
+//
+// 之所以要"显式直连": 公司内网常把 https_proxy 设成一个中继, 而它未必放行
+// 目标站点 —— 比如 web.whatsapp.com 就可能被中继以 504 拒掉, 直连反而是通的。
+func normProxy(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "direct", "off", "none", "no":
+		return "direct"
+	case "", "env", "auto":
+		return ""
+	}
+	return strings.TrimSpace(s)
+}
+
+// gwTransport 按凭证里的代理设置造一个 http.Transport; 返回 nil 表示用默认(读环境变量)。
+func gwTransport(c *gwCreds) *http.Transport {
+	p := normProxy(c.Proxy)
+	if p == "" {
+		return nil
+	}
+	tr := http.DefaultTransport.(*http.Transport).Clone()
+	if p == "direct" {
+		tr.Proxy = nil
+		return tr
+	}
+	u, err := url.Parse(p)
+	if err != nil {
+		return nil
+	}
+	tr.Proxy = http.ProxyURL(u)
+	return tr
+}
+
+func gwHTTPClient(c *gwCreds, timeout time.Duration) *http.Client {
+	cl := &http.Client{Timeout: timeout}
+	if tr := gwTransport(c); tr != nil {
+		cl.Transport = tr
+	}
+	return cl
+}
+
+// 环境里配了代理但网关没显式设置时, 值得提醒一句 —— 多数连不上都是这个原因
+func proxyHint(c *gwCreds) string {
+	if normProxy(c.Proxy) != "" {
+		return ""
+	}
+	for _, k := range []string{"https_proxy", "HTTPS_PROXY", "all_proxy", "ALL_PROXY"} {
+		if v := os.Getenv(k); v != "" {
+			return fmt.Sprintf(L("\n  note: %s=%s is set and is being used. If that proxy does not allow this site,\n  bypass it with:  cc2 gw login %s --proxy direct",
+				"\n  提示: 环境里有 %s=%s, 当前正在走它。若该代理不放行这个站点,\n  可以绕开:  cc2 gw login %s --proxy direct"), k, v, c.Kind)
+		}
+	}
+	return ""
 }
 
 // 过程汇报的详细程度; 默认 steps (发工具调用与中途叙述, 不发思考)
@@ -950,6 +1012,8 @@ func cmdGw(args []string) {
 		gwPrefix(rest)
 	case "verbosity", "verbose":
 		gwVerbosity(rest)
+	case "proxy":
+		gwProxy(rest)
 	case "serve":
 		if len(rest) == 0 {
 			die(L("usage: cc2 gw serve <tg|ws|feishu>", "用法: cc2 gw serve <tg|ws|feishu>"))
@@ -1021,6 +1085,9 @@ func gwLogin(args []string) {
 	}
 	if v, ok := opt["prefix"]; ok {
 		c.Prefix = strings.TrimSpace(v)
+	}
+	if v, ok := opt["proxy"]; ok {
+		c.Proxy = normProxy(v)
 	}
 	fmt.Printf(L("▶ logging in gateway: %s\n", "▶ 登录网关: %s\n"), p.Name())
 	if err := p.Login(c, opt, in); err != nil {
@@ -1191,6 +1258,44 @@ func gwVerbosity(args []string) {
 	}
 }
 
+func proxyLabel(v string) string {
+	switch normProxy(v) {
+	case "":
+		return L("(follows https_proxy / ALL_PROXY from the environment)",
+			"(跟随环境变量 https_proxy / ALL_PROXY)")
+	case "direct":
+		return L("direct (environment proxy bypassed)", "直连 (绕开环境变量里的代理)")
+	}
+	return normProxy(v)
+}
+
+func gwProxy(args []string) {
+	kind, _, pos := gwMustKind(args,
+		L("usage: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]",
+			"用法: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]"))
+	c, err := loadCreds(kind)
+	if err != nil {
+		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
+	}
+	if len(pos) == 0 {
+		fmt.Printf(L("proxy: %s\n", "代理: %s\n"), proxyLabel(c.Proxy))
+		if kind == gwFeishu {
+			fmt.Println(L("  note: this only affects REST calls; the long connection follows the environment.",
+				"  注意: 这只影响 REST 调用; 长连接由官方 SDK 建立, 仍读环境变量。"))
+		}
+		return
+	}
+	c.Proxy = normProxy(pos[0])
+	if err := saveCreds(c); err != nil {
+		die("%v", err)
+	}
+	fmt.Printf(L("proxy -> %s\n", "代理 -> %s\n"), proxyLabel(c.Proxy))
+	if gwRunning(kind) {
+		fmt.Printf(L("  (restart the daemon to apply: cc2 gw stop %s)\n",
+			"  (重启守护进程后生效: cc2 gw stop %s)\n"), kind)
+	}
+}
+
 func gwPair(args []string) {
 	kind, _, _ := gwMustKind(args, L("usage: cc2 gw pair <tg|ws|feishu>", "用法: cc2 gw pair <tg|ws|feishu>"))
 	c, err := loadCreds(kind)
@@ -1260,6 +1365,9 @@ func gwLs() {
 		if gwRunning(k) {
 			dm = fmt.Sprintf("pid %d", gwPid(k))
 		}
+		if c, err := loadCreds(k); err == nil && normProxy(c.Proxy) != "" {
+			dm += " " + normProxy(c.Proxy)
+		}
 		var sess []string
 		for _, a := range liveAttach(k) {
 			sess = append(sess, a.Account+":"+filepath.Base(a.Cwd))
@@ -1328,6 +1436,9 @@ func gwHelp() {
                                      quiet = final answer only
                                      steps = + tool calls (default)
                                      full  = + thinking and tool results
+  cc2 gw proxy <kind> [direct|env|<url>]
+                                   direct = ignore https_proxy (corporate relays often
+                                   block web.whatsapp.com with a 504 on CONNECT)
   cc2 gw log   <kind>              tail the daemon log
   cc2 gw stop  [kind]              stop the gateway daemon(s)
   cc2 gw logout <kind>             delete stored credentials
@@ -1346,6 +1457,7 @@ How each one connects (no public URL, no paid API):
 The gateway must already be logged in and have a non-empty allowlist — otherwise
 cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
   cc2 gw login tg --token 123:ABC --allow 456789
+  cc2 gw login ws --proxy direct
 `, `cc2 gw — 聊天网关 (Telegram / WhatsApp / 飞书)
 
   cc2 gw login <tg|ws|feishu>      登录网关 (活体校验后自动配对白名单)
@@ -1359,6 +1471,9 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
                                      quiet = 只发最终答案
                                      steps = + 工具调用 (默认)
                                      full  = + 思考过程与工具结果
+  cc2 gw proxy <网关> [direct|env|<url>]
+                                 direct = 绕开 https_proxy (公司内网中继常常不放行
+                                 web.whatsapp.com, CONNECT 直接被以 504 拒掉)
   cc2 gw log   <网关>              查看守护进程日志
   cc2 gw stop  [网关]              停止网关守护进程
   cc2 gw logout <网关>             删除已存凭证
@@ -1375,6 +1490,7 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
 
 网关必须已登录且白名单非空, 否则 cc2 拒绝启动 (不回落)。也支持非交互登录, 例如:
   cc2 gw login tg --token 123:ABC --allow 456789
+  cc2 gw login ws --proxy direct
 `))
 }
 

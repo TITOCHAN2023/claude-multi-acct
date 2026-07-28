@@ -69,6 +69,25 @@ func waWasSent(id string) bool {
 
 func waLogger() waLog.Logger { return waLog.Stdout("wa", "WARN", false) }
 
+// waNewClient 按凭证里的代理设置建连接。
+//
+// whatsmeow 默认会读 https_proxy —— 公司内网的中继常常不放行 web.whatsapp.com
+// (CONNECT 直接被以 504 拒掉), 这时要用 --proxy direct 显式绕开。
+func waNewClient(dev *store.Device, c *gwCreds) (*whatsmeow.Client, error) {
+	cli := whatsmeow.NewClient(dev, waLogger())
+	switch p := normProxy(c.Proxy); p {
+	case "":
+		// 跟随环境变量, 与 whatsmeow 默认一致
+	case "direct":
+		cli.SetProxy(nil)
+	default:
+		if err := cli.SetProxyAddress(p); err != nil {
+			return nil, fmt.Errorf(L("bad proxy %q: %v", "代理设置 %q 有问题: %v"), p, err)
+		}
+	}
+	return cli, nil
+}
+
 func waContainer(ctx context.Context) (*sqlstore.Container, error) {
 	gwMkdir()
 	store.SetOSInfo("cc2", [3]uint32{2, 0, 0}) // 手机上"已连接的设备"里显示的名字
@@ -131,7 +150,10 @@ func (p waProvider) Login(c *gwCreds, opt map[string]string, in *bufio.Reader) e
 	if err != nil {
 		return err
 	}
-	cli := whatsmeow.NewClient(dev, waLogger())
+	cli, err := waNewClient(dev, c)
+	if err != nil {
+		return err
+	}
 	defer cli.Disconnect()
 
 	qrCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
@@ -141,7 +163,7 @@ func (p waProvider) Login(c *gwCreds, opt map[string]string, in *bufio.Reader) e
 		return fmt.Errorf(L("cannot start QR pairing: %v", "无法开始扫码配对: %v"), err)
 	}
 	if err := cli.Connect(); err != nil {
-		return fmt.Errorf(L("cannot connect to WhatsApp: %v", "连不上 WhatsApp: %v"), err)
+		return fmt.Errorf(L("cannot connect to WhatsApp: %v%s", "连不上 WhatsApp: %v%s"), err, proxyHint(c))
 	}
 
 	fmt.Println(L("  → on your phone: WhatsApp ▸ Settings ▸ Linked devices ▸ Link a device, then scan:",
@@ -228,7 +250,10 @@ func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) erro
 	if dev.ID == nil {
 		return fmt.Errorf("%s", L("not paired — run: cc2 gw login ws", "还没配对 —— 执行: cc2 gw login ws"))
 	}
-	cli := whatsmeow.NewClient(dev, waLogger())
+	cli, err := waNewClient(dev, c)
+	if err != nil {
+		return err
+	}
 
 	// 只处理守护进程起来之后的新消息, 免得重连时把离线积压全重放一遍
 	since := time.Now()
@@ -261,7 +286,7 @@ func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) erro
 	})
 
 	if err := cli.Connect(); err != nil {
-		return fmt.Errorf(L("cannot connect to WhatsApp: %v", "连不上 WhatsApp: %v"), err)
+		return fmt.Errorf(L("cannot connect to WhatsApp: %v%s", "连不上 WhatsApp: %v%s"), err, proxyHint(c))
 	}
 	waMu.Lock()
 	waCli = cli

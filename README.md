@@ -229,6 +229,7 @@ cc2 gw test [网关]                    # 拿存下来的凭证再向平台校�
 cc2 gw allow tg <chat-id>             # 手工加白名单
 cc2 gw deny  tg <chat-id>
 cc2 gw prefix ws cc                   # 只把以 "cc " 开头的消息当提示词（见下）
+cc2 gw proxy ws direct                # 绕开环境变量里的代理（见下）
 cc2 gw log tg                         # 看守护进程日志
 cc2 gw stop [网关]                    # 停守护进程
 cc2 gw logout tg                      # 删凭证
@@ -237,6 +238,28 @@ cc2 gw logout tg                      # 删凭证
 **只有白名单里的 chat 能驱动 Claude**，其余消息直接丢弃并记一行日志——网关是能在你机器上跑命令的入口，这道闸不能省。白名单为空的网关会被 `cc2 <账号> tg` 拒绝启动。
 
 自问自答场景下，「给自己发消息」多半也是你的随手记事本。用 `cc2 gw prefix ws cc` 设个触发前缀，只有 `cc 帮我看下 CI` 这样的消息才会被送给 Claude，普通笔记不受影响。
+
+### 代理：公司内网多半要 `--proxy direct`
+
+网关默认跟随环境变量 `https_proxy` / `ALL_PROXY`（Go 的默认行为）。但公司内网的中继常常**不放行**这些站点——典型症状：
+
+```
+cc2: cannot connect to WhatsApp: failed to dial whatsapp web websocket:
+     ... Get "https://web.whatsapp.com/ws/chat": Gateway Timeout
+```
+
+那个 `Gateway Timeout` 不是 WhatsApp 返回的，是**代理拒了 CONNECT**（`CONNECT web.whatsapp.com:443` → `504`）。直连往往反而是通的。绕开它：
+
+```bash
+cc2 gw login ws --proxy direct     # 登录时指定
+cc2 gw proxy ws direct             # 之后改
+cc2 gw proxy ws env                # 改回跟随环境变量
+cc2 gw proxy ws http://127.0.0.1:7890   # 或指定自己的代理（也支持 socks5://）
+```
+
+设置存在凭证里，守护进程也用同一份，不依赖它启动时的环境。连不上且环境里有代理时，错误信息会直接把这条建议打出来。
+
+> 飞书的 `--proxy` 只影响 REST 调用；长连接由官方 SDK 建立，它只认环境变量。不过飞书域名通常已经在 `no_proxy` 里，一般不受影响。
 
 ### 过程也转发，不是只给一句结果
 
@@ -386,6 +409,7 @@ stateDiagram-v2
 | `CMA_GW_TIMEOUT` | `600`（秒） | 网关里单次 headless claude 调用的超时 |
 | `CMA_GW_STEP_INTERVAL` | `4`（秒） | 过程消息攒批发送的间隔 |
 | `CMA_TG_API` | `https://api.telegram.org` | Telegram Bot API 地址（自建 Bot API server 时用） |
+| `https_proxy` / `ALL_PROXY` | — | 网关默认跟随；被内网中继挡住时用 `cc2 gw proxy <网关> direct` 绕开 |
 
 ## 备注
 
