@@ -433,8 +433,8 @@ func runDefault(args []string) {
 
 // kinds/rest 已拆分好的版本 (给已经调用过 splitGateways 的调用方复用)
 func runDefaultWith(kinds, args []string) {
-	gwStartFor(kinds, "default", "", cmaHome())
-	execClaude("", cmaHome(), args)
+	extra := gwStartFor(kinds, "default", "", cmaHome())
+	execClaude("", cmaHome(), append(extra, args...))
 }
 
 // 启动指定账号。参数头部若是网关别名 (tg/ws/feishu) 则先接入网关再 exec claude;
@@ -448,8 +448,8 @@ func launch(name string, args []string) {
 		runDefaultWith(kinds, rest)
 		return
 	}
-	gwStartFor(kinds, name, dir, dir)
-	execClaude(dir, dir, rest)
+	extra := gwStartFor(kinds, name, dir, dir)
+	execClaude(dir, dir, append(extra, rest...))
 }
 
 // ---------- 子命令 ----------

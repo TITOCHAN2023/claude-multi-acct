@@ -68,6 +68,7 @@ type gwCreds struct {
 	Prefix    string            `json:"prefix,omitempty"`    // 非空时只处理以它开头的消息
 	Verbosity string            `json:"verbosity,omitempty"` // quiet / steps / full, 见 gw_stream.go
 	Proxy     string            `json:"proxy,omitempty"`     // "" 跟随环境变量 / "direct" 直连 / 代理 URL
+	Mode      string            `json:"mode,omitempty"`      // monitor(默认) / channel, 见 gw_plugin.go
 	CreatedAt string            `json:"created_at"`
 }
 
@@ -126,6 +127,35 @@ func proxyHint(c *gwCreds) string {
 			return fmt.Sprintf(L("\n  note: %s=%s is set and is being used. If that proxy does not allow this site,\n  bypass it with:  cc2 gw login %s --proxy direct",
 				"\n  提示: 环境里有 %s=%s, 当前正在走它。若该代理不放行这个站点,\n  可以绕开:  cc2 gw login %s --proxy direct"), k, v, c.Kind)
 		}
+	}
+	return ""
+}
+
+// 入站消息怎么进会话:
+//
+//	monitor  插件的 background monitor 打一行 stdout -> 会话里显示成 "Monitor event"
+//	         文档化通道, 无准入门槛, 稳
+//	channel  MCP server 声明 claude/channel 能力并推 notification -> 会话里显示成
+//	         <channel source=…> 一等用户消息, 与官方 Channels 完全一致;
+//	         需要官网账号(firstParty)且要带 --dangerously-load-development-channels
+func (c *gwCreds) mode() string {
+	if normMode(c.Mode) == gwModeChannel {
+		return gwModeChannel
+	}
+	return gwModeMonitor
+}
+
+const (
+	gwModeMonitor = "monitor"
+	gwModeChannel = "channel"
+)
+
+func normMode(s string) string {
+	switch strings.ToLower(strings.TrimSpace(s)) {
+	case "channel", "channels", "native", "official":
+		return gwModeChannel
+	case "monitor", "monitors", "compat", "":
+		return gwModeMonitor
 	}
 	return ""
 }
@@ -488,7 +518,7 @@ func gwPreflight(kinds []string) error {
 
 // gwAttachAll: 在 exec claude 之前注册挂载点并拉起各网关守护进程。
 // account 为展示名; configDir=""/flagDir 与 execClaude 保持一致。
-func gwAttachAll(kinds []string, account, configDir, flagDir string) {
+func gwAttachAll(kinds []string, account, configDir, flagDir string) gwAttach {
 	cwd, _ := os.Getwd()
 	at := gwAttach{
 		Account:   account,
@@ -512,6 +542,7 @@ func gwAttachAll(kinds []string, account, configDir, flagDir string) {
 		fmt.Fprintf(os.Stderr, L("▶ gateway %s attached (%s) — account %s, dir %s\n",
 			"▶ 已接入 %s 网关 (%s) —— 账号 %s, 目录 %s\n"), p.Name(), label, account, cwd)
 	}
+	return at
 }
 
 // splitGateways: 从参数头部连续吃掉网关别名, 返回(去重后的网关列表, 其余参数)。
@@ -533,15 +564,60 @@ func splitGateways(args []string) ([]string, []string) {
 	return kinds, args[i:]
 }
 
-// gwStartFor: 启动路径统一入口 —— 有网关就先过硬门槛再挂载。
-func gwStartFor(kinds []string, account, configDir, flagDir string) {
+// gwStartFor: 启动路径统一入口 —— 过硬门槛、挂载、生成会话内插件。
+// 返回要额外传给 claude 的参数 (--plugin-dir), 让聊天消息能直接进这个会话。
+func gwStartFor(kinds []string, account, configDir, flagDir string) []string {
 	if len(kinds) == 0 {
-		return
+		return nil
 	}
 	if err := gwPreflight(kinds); err != nil {
 		die("%v", err)
 	}
-	gwAttachAll(kinds, account, configDir, flagDir)
+	at := gwAttachAll(kinds, account, configDir, flagDir)
+
+	if os.Getenv("CMA_GW_NO_PLUGIN") != "" {
+		fmt.Fprintln(os.Stderr, L("  (CMA_GW_NO_PLUGIN set — chat goes to a separate headless session)",
+			"  (设了 CMA_GW_NO_PLUGIN —— 聊天将走独立的 headless 会话)"))
+		return nil
+	}
+	self, err := os.Executable()
+	if err != nil {
+		return nil
+	}
+
+	// 只要有一个网关选了 channel 模式, 这次会话就整体走 channel
+	channel := false
+	for _, k := range kinds {
+		if c, err := loadCreds(k); err == nil && c.mode() == gwModeChannel {
+			channel = true
+		}
+	}
+	if channel {
+		if err := ensureChannelPlugin(configDir, self); err != nil {
+			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
+				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
+			channel = false
+		} else if settings, err := channelSettings(); err != nil {
+			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
+				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
+			channel = false
+		} else {
+			fmt.Fprintln(os.Stderr, L("  chat messages arrive as native channel messages in THIS session",
+				"  聊天消息会作为原生 channel 消息进入本会话"))
+			return append([]string{"--settings", settings}, channelLaunchArgs()...)
+		}
+	}
+
+	dir, err := writeGatewayPlugin(kinds, at.key(), self, false)
+	if err != nil {
+		// 插件生成失败不该挡住启动 —— 大不了退回 headless
+		fmt.Fprintf(os.Stderr, L("cc2: could not build the session plugin (%v); chat will use a separate headless session\n",
+			"cc2: 会话插件生成失败 (%v); 聊天将走独立的 headless 会话\n"), err)
+		return nil
+	}
+	fmt.Fprintln(os.Stderr, L("  chat messages will land in THIS session (via the cc2-gateway plugin)",
+		"  聊天消息会直接进入本会话 (通过 cc2-gateway 插件)"))
+	return []string{"--plugin-dir", dir, "--settings", filepath.Join(dir, gwSessionSettings)}
 }
 
 // ---------- 桥接: 把一条聊天消息交给 claude ----------
@@ -659,6 +735,9 @@ type gwDaemon struct {
 	mu    sync.Mutex // 保护 state
 	busyM sync.Mutex
 	busy  map[string]*sync.Mutex // 每个 chat 串行, 防同一会话并发 resume
+
+	consMu    sync.Mutex
+	consumers []*ipcConsumer // 已订阅的 claude 会话 (插件里的 monitor)
 }
 
 func (d *gwDaemon) chatLock(chat string) *sync.Mutex {
@@ -763,6 +842,19 @@ func (d *gwDaemon) handle(m gwMsg) {
 		}
 		paths = append(paths, path)
 	}
+	// 有会话订阅了这个挂载点 -> 直接投进那个会话 (与官方 Channels 同效),
+	// 没有才回落到 headless 另开一段对话
+	if c := d.consumerFor(at.key()); c != nil {
+		if err := c.send(ipcMsg{Op: ipcMessage, Chat: m.ChatID, User: m.UserID, Text: text, Media: paths}); err == nil {
+			gwLog(L("%s %s -> live session (%s): %.60s", "%s %s -> 会话内 (%s): %.60s"),
+				at.Account, m.ChatID, filepath.Base(at.Cwd), text)
+			return
+		} else {
+			gwLog(L("delivering into the live session failed (%v) — falling back to headless",
+				"投进会话失败 (%v) —— 回落 headless"), err)
+		}
+	}
+
 	prompt := buildPrompt(text, paths)
 
 	key := d.sessKey(m.ChatID, at)
@@ -1030,7 +1122,12 @@ func gwServe(kind string) {
 				if !time.Now().After(deadline) {
 					continue
 				}
-				pruneAttach(kind)
+				live := pruneAttach(kind)
+				keys := map[string]bool{}
+				for _, a := range live {
+					keys[a.key()] = true
+				}
+				pruneGatewayPlugins(keys)
 				if gwDaemonShouldExit(kind) {
 					gwLog(L("no live cc2 session left — %s gateway daemon exiting",
 						"没有活着的 cc2 会话了 —— %s 网关守护进程退出"), p.Name())
@@ -1042,6 +1139,15 @@ func gwServe(kind string) {
 	}()
 
 	pruneMedia(kind)
+	// socket 是"消息直接进会话"这条路的通道; 起不来也不该让网关整个瘫掉,
+	// 退回 headless 仍然可用
+	if closeIPC, err := d.serveIPC(); err != nil {
+		gwLog(L("cannot open the gateway socket (%v) — sessions will fall back to headless",
+			"打不开网关 socket (%v) —— 将回落 headless"), err)
+	} else {
+		defer closeIPC()
+	}
+
 	gwLog(L("%s gateway daemon up (%s), allowlist %d, %d live session(s)",
 		"%s 网关守护进程启动 (%s), 白名单 %d 个, %d 个活会话"),
 		p.Name(), c.Label, len(c.Allowed), len(liveAttach(kind)))
@@ -1080,10 +1186,18 @@ func cmdGw(args []string) {
 		gwPrefix(rest)
 	case "verbosity", "verbose":
 		gwVerbosity(rest)
+	case "mode":
+		gwMode(rest)
 	case "proxy":
 		gwProxy(rest)
 	case "session", "sessions":
 		gwSessions(rest)
+	case "stream":
+		gwStreamCmd(rest)
+	case "reply":
+		gwReplyCmd(rest)
+	case "mcp":
+		gwMCPCmd(rest)
 	case "serve":
 		if len(rest) == 0 {
 			die(L("usage: cc2 gw serve <tg|ws|feishu>", "用法: cc2 gw serve <tg|ws|feishu>"))
@@ -1388,6 +1502,44 @@ func gwSessions(args []string) {
 		"  (聊天与终端是两段独立对话; 这是把聊天那段接回终端的办法)"))
 }
 
+func modeHint(m string) string {
+	if m == gwModeChannel {
+		return L("  native channels: messages arrive as <channel> user messages, exactly like the official plugin.\n"+
+			"  needs a claude.ai account (not Bedrock/Vertex/API key); cc2 passes --dangerously-load-development-channels\n"+
+			"  because the channel allowlist is Anthropic's and third parties are not on it.",
+			"  原生 channel: 消息作为 <channel> 用户消息进入会话, 与官方插件完全一致。\n"+
+				"  需要官网账号(不能是 Bedrock/Vertex/API key); cc2 会自动带上 --dangerously-load-development-channels,\n"+
+				"  因为那份 allowlist 是 Anthropic 维护的, 第三方进不去。")
+	}
+	return L("  monitor: messages arrive as \"Monitor event\" notifications. Documented, no gate, stable.",
+		"  monitor: 消息以 \"Monitor event\" 通知形式进入会话。文档化通道, 无门槛, 稳。")
+}
+
+func gwMode(args []string) {
+	kind, _, pos := gwMustKind(args,
+		L("usage: cc2 gw mode <tg|ws|feishu> [monitor|channel]",
+			"用法: cc2 gw mode <tg|ws|feishu> [monitor|channel]"))
+	c, err := loadCreds(kind)
+	if err != nil {
+		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
+	}
+	if len(pos) == 0 {
+		fmt.Printf(L("mode: %s\n", "模式: %s\n"), c.mode())
+		fmt.Println(modeHint(c.mode()))
+		return
+	}
+	m := normMode(pos[0])
+	if m == "" {
+		die(L("unknown mode %q (use: monitor / channel)", "未知模式 %q (可用: monitor / channel)"), pos[0])
+	}
+	c.Mode = m
+	if err := saveCreds(c); err != nil {
+		die("%v", err)
+	}
+	fmt.Printf(L("mode -> %s\n", "模式 -> %s\n"), m)
+	fmt.Println(modeHint(m))
+}
+
 func gwPair(args []string) {
 	kind, _, _ := gwMustKind(args, L("usage: cc2 gw pair <tg|ws|feishu>", "用法: cc2 gw pair <tg|ws|feishu>"))
 	c, err := loadCreds(kind)
@@ -1554,6 +1706,10 @@ func gwHelp() {
   cc2 gw deny  <kind> <chat-id...> remove from the allowlist
   cc2 gw pair  <kind>              wait for a message and allowlist that chat
   cc2 gw prefix <kind> [text|off]  only treat messages starting with <text> as prompts
+  cc2 gw mode <kind> [monitor|channel]
+                                   how inbound messages enter the session:
+                                     monitor = "Monitor event" notification (default, no gate)
+                                     channel = native <channel> message, same as the official plugin
   cc2 gw verbosity <kind> [level]  how much of Claude's work to relay to chat:
                                      quiet = final answer only
                                      steps = + tool calls (default)
@@ -1562,6 +1718,9 @@ func gwHelp() {
                                    direct = ignore https_proxy (corporate relays often
                                    block web.whatsapp.com with a 504 on CONNECT)
   cc2 gw session <kind>            list chat conversations + how to resume them in a terminal
+  cc2 gw stream <kind>             (internal) used by the session plugin's monitor
+  cc2 gw reply  <kind> --chat <id> <text>
+                                   send a reply to a chat (Claude calls this from a session)
   cc2 gw log   <kind>              tail the daemon log
   cc2 gw stop  [kind]              stop the gateway daemon(s)
   cc2 gw logout <kind>             delete stored credentials
@@ -1590,6 +1749,10 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
   cc2 gw deny  <网关> <chat-id...> 从白名单移除
   cc2 gw pair  <网关>              等一条消息, 把该 chat 加进白名单
   cc2 gw prefix <网关> [文本|off]  只把以该前缀开头的消息当提示词
+  cc2 gw mode <网关> [monitor|channel]
+                                 入站消息怎么进会话:
+                                   monitor = "Monitor event" 通知 (默认, 无门槛)
+                                   channel = 原生 <channel> 消息, 与官方插件一致
   cc2 gw verbosity <网关> [级别]   转发多少过程到聊天里:
                                      quiet = 只发最终答案
                                      steps = + 工具调用 (默认)
@@ -1598,6 +1761,9 @@ cc2 refuses to start (no fallback). Non-interactive login is supported too, e.g.
                                  direct = 绕开 https_proxy (公司内网中继常常不放行
                                  web.whatsapp.com, CONNECT 直接被以 504 拒掉)
   cc2 gw session <网关>            列出聊天对话, 以及怎么在终端里接着聊
+  cc2 gw stream <网关>             (内部) 会话插件的 monitor 用它订阅消息
+  cc2 gw reply  <网关> --chat <id> <文本>
+                                   把回复发回聊天 (会话里的 Claude 调用它)
   cc2 gw log   <网关>              查看守护进程日志
   cc2 gw stop  [网关]              停止网关守护进程
   cc2 gw logout <网关>             删除已存凭证

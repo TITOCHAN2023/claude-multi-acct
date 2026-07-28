@@ -230,6 +230,7 @@ cc2 gw allow tg <chat-id>             # 手工加白名单
 cc2 gw deny  tg <chat-id>
 cc2 gw prefix ws cc                   # 只把以 "cc " 开头的消息当提示词（见下）
 cc2 gw proxy ws direct                # 绕开环境变量里的代理（见下）
+cc2 gw mode ws channel                # 入站走原生 channel（见"和官方 Channels 的关系"）
 cc2 gw log tg                         # 看守护进程日志
 cc2 gw stop [网关]                    # 停守护进程
 cc2 gw logout tg                      # 删凭证
@@ -311,11 +312,9 @@ cc2 gw verbosity ws full     # + 思考过程与工具结果摘要
 
 ### 聊天与终端是两段对话
 
-**这是本方案的硬限制，得说清楚**：聊天里的对话和你终端里 `cc2 1 ws` 那个交互式会话，是**同一账号、同一目录下的两段独立会话**，不会实时互相同步。
+**现在默认是同步的**：`cc2 1 ws` 启动时会往会话里注入 cc2-gateway 插件，聊天消息直接进**这个**会话，Claude 带着完整上下文干活，再用 `chat_reply` 工具把答案发回手机——和官方 Channels 一样。
 
-原因是 Claude Code 没有提供"让第二个客户端驱动同一个交互式 session"的接口——官方 Channels 能做到，是因为它是跑在会话内部的插件；本网关是外部进程，只能另起 headless 会话。
-
-能做到的是**接力**，不是同步：
+只有在**没有任何终端会话挂着**这个网关时，才回落到独立的 headless 会话（这样人不在电脑前也能用）。那种情况下两段对话是分开的，用**接力**衔接：
 
 ```
 /session          # 在聊天里发这个，会回给你终端里接着聊的命令
@@ -344,23 +343,45 @@ cc2 gw session ws    # 或在终端列出所有聊天对话
 
 ### 和 Claude Code 官方 Channels 的关系
 
-Claude Code 从 v2.1.80 起自带 Channels（官方 Telegram / Discord 插件），能把消息**直接注入正在跑的那个交互式会话**——这一点本网关做不到（claude 没有让第二个客户端驱动同一个交互式 session 的接口）。
+Claude Code 从 v2.1.80 起自带 Channels（官方 Telegram / Discord 插件）。逆向 claude 二进制后确认，它的机制是：
 
-取舍是清楚的：
+> `channelsEnabled` 的设置项原文：*Managed-org opt-in for channel notifications (**MCP servers with the `claude/channel` capability** pushing inbound messages)*
 
-| | 官方 Channels | cc2 网关 |
+也就是说，**channel = 声明了 `claude/channel` 能力的 MCP server**，通过 `notifications/claude/channel` 把入站消息推给 Claude Code，后者用 `wrapChannelMessage` 包成 `<channel source=…>` 注入正在跑的会话，再由一个专用工具回复。
+
+**cc2 走的是同一条通道**（`cc2 gw mode <网关> channel`）。两种模式：
+
+| | monitor（默认） | channel |
 |---|---|---|
-| 平台 | Telegram / Discord | Telegram / **WhatsApp 自问自答** / **飞书** |
-| 接进哪 | 正在跑的交互式会话本身 | 同账号同目录下另开的 headless 会话 |
-| 与终端同步 | 是（就是同一段对话） | 否，两段独立会话，可用 `/session` 接力 |
-| 多模态 | 平台原生 | 图片/文档/语音入站，图片/PDF 出站 |
-| 会话关了 | 消息不投递 | 守护进程自动收工（本来就绑在会话上） |
-| 多账号 | 跟着当前会话 | `/targets` 在多个 cc2 账号/目录间切 |
-| 前置 | Bun + claude.ai 登录 | 只要 cc2 |
+| 入站 | 插件 background monitor 的 stdout | `notifications/claude/channel`，与官方同一方法 |
+| 会话里 | `Monitor event: …` | `← chat: …`（一等 channel 消息） |
+| 回复 | MCP 工具 `chat_reply` | 同左 |
+| 准入 | 无 | 需 `--dangerously-load-development-channels`，每次启动弹一次确认 |
+| 安装 | `--plugin-dir` 临时加载 | 需真正安装（cc2 自建本地 marketplace 自动装） |
 
-**只用 Telegram / Discord 的话，官方 Channels 更直接。** cc2 网关的价值在 WhatsApp 自问自答和飞书这两个官方没覆盖的入口，以及"按 cc2 账号挂载、多会话可切换"。两者不冲突，可以同时开。
+**关于「只有官方账号能用」——那是两件事**：
 
-### 它到底是怎么接上去的
+```js
+if (!capabilities?.experimental?.["claude/channel"]) → 跳过: 未声明能力
+if (provider !== "firstParty")                       → 跳过: 第三方提供商不支持
+if (policyBlocked)                                   → 跳过: 组织策略
+if (!findChannelEntry(server, --channels))           → 跳过: 不在本次列表里
+if (kind === "plugin" && marketplace 不匹配)          → 跳过
+if (!entry.dev && 不在 allowlist)                     → 跳过
+```
+
+- `firstParty` 限制的是**模型提供商**（不能是 Bedrock / Vertex / API key），不是插件作者。cc2 用户按定义就是官网账号，不受影响。
+- 限制插件作者的是 `allowedChannelPlugins` allowlist（Anthropic 维护）。但**带 `dev` 标记的条目会跳过这项检查**，`--dangerously-load-development-channels` 正是给条目打这个标记的。
+
+所以第三方完全能做到一致的效果，代价就是那个 flag 和它每次启动的确认框。默认仍是 monitor 模式——channel 模式压在未公开的内部协议上，claude 更新可能变。
+
+```bash
+cc2 gw mode ws            # 看当前模式
+cc2 gw mode ws channel    # 切到原生 channel
+cc2 gw mode ws monitor    # 切回默认
+```
+
+### 它到底是怎么接上去的### 它到底是怎么接上去的
 
 ```mermaid
 flowchart LR
@@ -447,6 +468,7 @@ stateDiagram-v2
 | `CMA_CLAUDE_FLAGS` | 空 | 额外附加的启动参数（逃生阀）；`skip`/`rc` 请用 `cc2 set` 开关 |
 | `CMA_GW_TIMEOUT` | `600`（秒） | 网关里单次 headless claude 调用的超时 |
 | `CMA_GW_STEP_INTERVAL` | `4`（秒） | 过程消息攒批发送的间隔 |
+| `CMA_GW_NO_PLUGIN` | 空 | 设了就不注入会话插件，聊天一律走独立 headless 会话 |
 | `CMA_TG_API` | `https://api.telegram.org` | Telegram Bot API 地址（自建 Bot API server 时用） |
 | `https_proxy` / `ALL_PROXY` | — | 网关默认跟随；被内网中继挡住时用 `cc2 gw proxy <网关> direct` 绕开 |
 
