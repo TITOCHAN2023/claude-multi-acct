@@ -1,6 +1,10 @@
 # claude-multi-acct (cc2)
 
-官网 **多账号并行 / 轮询** 工具（Go 单二进制，零第三方依赖）。核心目标：让多个 Claude 官网账号能**同时并行跑**、均摊用量，同时保证**当前账号永远垫底**——本工具任何代码路径都不会修改默认账号凭证，出任何问题都回落到默认账号。
+官网 **多账号并行 / 轮询** 工具（Go 单二进制）。核心目标：让多个 Claude 官网账号能**同时并行跑**、均摊用量，同时保证**当前账号永远垫底**——本工具任何代码路径都不会修改默认账号凭证，出任何问题都回落到默认账号。
+
+另外提供**聊天网关**（[见下](#聊天网关gateway)）：`cc2 <账号> tg|ws|feishu` 启动时顺带把 Telegram / WhatsApp / 飞书接进来，人在外面也能用手机驱动这台机器上的 Claude Code。
+
+> 账号管理部分仍是零第三方依赖；网关部分引入了 `whatsmeow`（WhatsApp Web 协议）、纯 Go 的 `modernc.org/sqlite` 和飞书官方 SDK——这是"不走付费 API、不要公网地址"的代价。二进制因此从 ~3MB 涨到 ~19MB。
 
 ## 为什么这样就够了（机制，反查自 `claude` 二进制 v2.1.216）
 
@@ -113,6 +117,7 @@ cc2 add work2            # 新增账号 work2 并交互登录 (/login)
 cc2 add work3 --global   # 新增并直接共享全局设置(选择性软链具体子项)
 cc2 work2                # 以 work2 账号启动 claude
 cc2 work2 --resume       # 参数原样透传给 claude
+cc2 work2 tg             # 启动并接入 Telegram 网关 (tg/ws/feishu, 见"聊天网关")
 cc2 next                 # 轮询: 自动挑下一个账号启动, 均摊用量
 cc2 link work2           # 切到[全局]: 软链 skills/plugins/settings 等子项到 ~/.claude
 cc2 unlink work2         # 切回[独立]: 断开软链, 从备份恢复
@@ -121,6 +126,8 @@ cc2 set work2 rc on      # 打开 --remote-control (默认关)
 cc2 set default skip on  # 也可给垫底账号设开关
 cc2 ls                   # 列出账号 / 模式 / 启动参数开关 / 登录邮箱 / 凭证
 cc2 rm work2             # 删除账号 (从不碰 ~/.claude)
+cc2 gw login tg          # 登录聊天网关 (完整用法: cc2 gw help)
+cc2 gw ls                # 网关一览: 登录态 / 守护进程 / 已挂载会话
 cc2 help
 ```
 
@@ -181,6 +188,141 @@ cc2 watch stop           # 停止 (前台跑则直接 Ctrl-C)
 
 并行跑：在不同终端分别 `cc2 alpha`、`cc2 beta`、`cc2 gamma`，互不干扰，各耗各的用量。
 
+## 聊天网关（gateway）
+
+在启动账号的同时把一个聊天入口挂上，之后人不在电脑前也能用手机驱动这台机器上的 Claude Code：
+
+```bash
+cc2 gw login tg          # 先把网关登录好（只需一次）
+cc2 work2 tg             # 以 work2 启动 claude，并顺带接入 Telegram
+cc2 work2 tg feishu -c   # 可以同时挂多个；后面的参数原样透传给 claude
+cc2 next ws              # 轮询启动同理
+```
+
+**网关必须提前登录好，否则不允许启动**——`cc2 <账号> tg` 会先做活体校验（真的去平台换一次 token / 查一次配对状态），凭证缺失、失效或白名单为空一律直接退出，**不回落**。这一点和"账号解析失败就垫底"的规则不同：网关是你显式要求接入的，静默降级成"没接上"比报错更糟。
+
+### 三种网关
+
+都**不需要公网地址、不用付费接口**：
+
+| 网关 | 别名 | 怎么连 | 登录方式 |
+|---|---|---|---|
+| Telegram | `tg` / `telegram` | Bot API 长轮询 | 找 [@BotFather](https://t.me/BotFather) `/newbot` 要个 token |
+| WhatsApp | `ws` / `wa` / `whatsapp` | WhatsApp Web 多设备协议 | 手机扫一次二维码 |
+| 飞书 / Lark | `feishu` / `lark` / `fs` | 开放平台自建应用 websocket 长连接 | app_id + app_secret |
+
+**WhatsApp 是"自问自答"**：扫码把这台机器变成你账号的一台"已连接的设备"，然后在 WhatsApp 里打开**「给自己发消息」**那个会话——你发什么，Claude 就在同一个会话里回什么。不需要第二个号、不需要 Business API、不花钱。会话落在 `~/.cc2/.gateways/whatsapp.db`，之后不用再扫。
+
+飞书需要在开放平台把**事件订阅方式选成「使用长连接接收事件」**，订阅 `im.message.receive_v1`，并授予 `im:message` 与 `im:message:send_as_bot` 权限。
+
+### 登录与白名单
+
+```bash
+cc2 gw login tg                       # 交互式：粘 token → 活体校验 → 让你发条消息完成配对
+cc2 gw login tg --token 123:ABC --allow 456789   # 非交互式（脚本友好）
+cc2 gw login ws                       # 打印二维码，手机扫；白名单自动 = 你自己
+cc2 gw login feishu                   # 输 app_id / app_secret → 私聊机器人完成配对
+cc2 gw login ws --relogin             # 丢掉旧设备会话，重新扫码
+
+cc2 gw ls                             # 一览：登录态 / 守护进程 / 已挂载的会话
+cc2 gw test [网关]                    # 拿存下来的凭证再向平台校验一次
+cc2 gw allow tg <chat-id>             # 手工加白名单
+cc2 gw deny  tg <chat-id>
+cc2 gw prefix ws cc                   # 只把以 "cc " 开头的消息当提示词（见下）
+cc2 gw log tg                         # 看守护进程日志
+cc2 gw stop [网关]                    # 停守护进程
+cc2 gw logout tg                      # 删凭证
+```
+
+**只有白名单里的 chat 能驱动 Claude**，其余消息直接丢弃并记一行日志——网关是能在你机器上跑命令的入口，这道闸不能省。白名单为空的网关会被 `cc2 <账号> tg` 拒绝启动。
+
+自问自答场景下，「给自己发消息」多半也是你的随手记事本。用 `cc2 gw prefix ws cc` 设个触发前缀，只有 `cc 帮我看下 CI` 这样的消息才会被送给 Claude，普通笔记不受影响。
+
+### 过程也转发，不是只给一句结果
+
+只回最终答案的话，手机那头就是几分钟空白然后突然一大段——不知道它在干嘛、卡没卡住、要不要打断。所以网关跟着 `claude -p --output-format stream-json` 的事件流走，把**思考、工具调用、中途叙述**都转出去，和终端里看到的基本同步：
+
+```
+💭 The user wants me to read notes.txt and tell them how many TODOs remain.
+   Let me read the file first.
+
+🔧 Read · /path/to/notes.txt
+   ↳ 1  TODO: fix the parser  2  TODO: add tests  3  done: ship it
+
+💭 Looking at the file: line 1 and 2 are TODOs, line 3 is done. So 2 remain.
+
+There are **2 TODOs** remaining:
+1. fix the parser
+2. add tests
+```
+
+三档详细程度，按网关设置：
+
+```bash
+cc2 gw verbosity ws          # 看当前设置
+cc2 gw verbosity ws quiet    # 只发最终答案
+cc2 gw verbosity ws steps    # + 工具调用与中途叙述（默认）
+cc2 gw verbosity ws full     # + 思考过程与工具结果摘要
+```
+
+也可以在聊天里随时 `/verbose full` 切换。
+
+聊天平台都有频率限制，所以进度不是来一条发一条，而是攒一小批再发（默认 4 秒，`CMA_GW_STEP_INTERVAL` 可调）。最终答案由 `result` 事件单独发，过程流里会把它扣掉，不会重复。
+
+### 在聊天里能做什么
+
+```
+/targets       列出当前活着的 cc2 会话
+/use <n>       把本对话切到第 n 个会话
+/status        当前账号 / 目录 / claude 会话 id
+/new           另起一段全新的 Claude 对话
+/verbose <级别> 转发多少过程（quiet / steps / full）
+/whoami        显示本对话的 chat id（配白名单时用）
+/help
+```
+
+其余内容一律当作提示词发给 Claude。不认识的 `/xxx` 会原样透传——Claude 自己有斜杠命令。
+
+### 和 Claude Code 官方 Channels 的关系
+
+Claude Code 从 v2.1.80 起自带 Channels（官方 Telegram / Discord 插件），能把消息**直接注入正在跑的那个交互式会话**——这一点本网关做不到（claude 没有让第二个客户端驱动同一个交互式 session 的接口）。
+
+取舍是清楚的：
+
+| | 官方 Channels | cc2 网关 |
+|---|---|---|
+| 平台 | Telegram / Discord | Telegram / **WhatsApp 自问自答** / **飞书** |
+| 接进哪 | 正在跑的交互式会话本身 | 同账号同目录下另开的 headless 会话 |
+| 会话关了 | 消息不投递 | 守护进程自动收工（本来就绑在会话上） |
+| 多账号 | 跟着当前会话 | `/targets` 在多个 cc2 账号/目录间切 |
+| 前置 | Bun + claude.ai 登录 | 只要 cc2 |
+
+**只用 Telegram / Discord 的话，官方 Channels 更直接。** cc2 网关的价值在 WhatsApp 自问自答和飞书这两个官方没覆盖的入口，以及"按 cc2 账号挂载、多会话可切换"。两者不冲突，可以同时开。
+
+### 它到底是怎么接上去的
+
+```mermaid
+flowchart LR
+    U[cc2 work2 tg] --> PF{网关已登录?<br/>活体校验 + 白名单非空}
+    PF -->|否| DIE[直接退出<br/>不回落]
+    PF -->|是| REG[注册挂载点<br/>account/cwd/pid]
+    REG --> D[[确保 tg 守护进程在跑]]
+    REG --> EX[syscall.Exec claude<br/>终端体验完全不变]
+
+    P((Telegram)) <--> D
+    D -->|白名单通过| ASK["claude -p --resume<br/>在挂载点的账号+目录下"]
+    ASK --> D
+
+    style DIE fill:#fde,stroke:#c33
+```
+
+几个刻意的设计：
+
+- **网关是独立守护进程，不在 claude 进程里。** `execClaude` 用 `syscall.Exec` 把自己替换成 claude，同进程里塞不下任何东西。但 exec 前拿到的 `os.Getpid()` 在 exec 之后仍是同一个 pid——正好拿它当"这个会话还活着吗"的判据。**所有挂载的会话都退出后，守护进程自动收工**，不留孤儿进程。
+- **每种网关只有一个守护进程。** 一个 bot token 同时只能被一个进程长轮询，WhatsApp 一个账号同时只能有一条连接。所以多个 `cc2 xx tg` 会话共享同一个守护进程，各自注册成一个挂载点，聊天里用 `/targets` / `/use` 切换。
+- **聊天里的对话和终端里的是两段独立会话。** claude 没有让两个客户端驱动同一个交互式 session 的接口；网关走的是 `claude -p`（headless），在**同一个账号、同一个目录**下另开一段对话，按 chat 记住 session id 并 `--resume`。所以终端里正在跑的东西不会被聊天打断。
+- **权限开关照旧生效。** 网关继承该账号的 `skip` 开关（`cc2 set work2 skip on`）；`rc`（`--remote-control`）是交互式专用，绝不会传给 headless。没开 `skip` 时，headless 遇到需要授权的工具调用会自己拒绝并继续，不会卡住等人。
+
 ## 独立 / 全局 两种模式
 
 每个账号可在两种模式间切换。**凭证与登录态在两种模式下都完全独立**（keychain 按 `CLAUDE_CONFIG_DIR` 路径字符串 hash；而 `.claude.json`/`.credentials.json` 永不软链）：
@@ -221,6 +363,18 @@ stateDiagram-v2
 - `.claude.json`（登录身份）与 `.credentials.json`（凭证）由内置 `neverLink` 清单强制排除，任何模式下都各账号独立，绝不串号。
 - 启动通过 `syscall.Exec` 替换进程直接接管 claude；构造环境时清空第三方 `ANTHROPIC_*` / `CLAUDE_CODE_*` 变量，按需设/不设 `CLAUDE_CONFIG_DIR`，不污染调用者 shell。
 
+### 网关侧
+
+网关是一个能在你机器上跑命令的远程入口，所以这几条是硬的：
+
+- **白名单强制**：只有 `allowed` 列表里的 chat 能驱动 Claude，其余消息连 claude 都不会启动，只记一行日志。白名单为空的网关会被启动流程拒绝。
+- **凭证 0600**，存在 `~/.cc2/.gateways/<网关>.json`；WhatsApp 的设备会话在同目录 `whatsapp.db`。`cc2 gw logout ws` 会把它一并删掉。
+- **登录失败不留痕**：活体校验没过就直接退出，不会把坏凭证写进盘。
+- **接入失败不降级**：网关未登录 / 失效 / 白名单为空 / 守护进程起不来，一律 `die`，不会"悄悄没接上"就把 claude 起起来。
+- `--remote-control` 绝不会传给 headless 的网关会话；`skip` 开关照旧按账号生效。
+- 网关只处理**文本**消息，图片/语音/文件一律忽略。
+- `full` 档会把**思考过程与工具结果**发进聊天记录，里面可能有你代码库的片段。发之前想清楚那个会话是不是只有你能看到——自问自答的 WhatsApp 是安全的，飞书群不是。
+
 ## 配置项（环境变量，可选）
 
 | 变量 | 默认 | 说明 |
@@ -229,6 +383,9 @@ stateDiagram-v2
 | `CMA_GLOBAL_DIR` | `~/.claude` | [全局]模式软链的目标 |
 | `CMA_GLOBAL_LINKS` | `settings.json CLAUDE.md skills plugins commands agents sessions projects todos` | [全局]模式软链的具体子项清单 |
 | `CMA_CLAUDE_FLAGS` | 空 | 额外附加的启动参数（逃生阀）；`skip`/`rc` 请用 `cc2 set` 开关 |
+| `CMA_GW_TIMEOUT` | `600`（秒） | 网关里单次 headless claude 调用的超时 |
+| `CMA_GW_STEP_INTERVAL` | `4`（秒） | 过程消息攒批发送的间隔 |
+| `CMA_TG_API` | `https://api.telegram.org` | Telegram Bot API 地址（自建 Bot API server 时用） |
 
 ## 备注
 

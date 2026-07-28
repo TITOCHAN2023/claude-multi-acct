@@ -11,7 +11,12 @@ accounts/*
 # 编译产物 (二进制单独 build/install, 不入库)
 /cc2
 /dist/
+/claude-multi-acct
 
 # 杂项
 .DS_Store
 *.log
+
+# 网关凭证 / WhatsApp 设备会话 (若把 CMA_HOME 指到了仓库目录)
+.gateways/
+*.db

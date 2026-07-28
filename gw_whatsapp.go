@@ -1,0 +1,281 @@
+// WhatsApp 网关: 走 WhatsApp Web 多设备协议 (whatsmeow), 不用官方付费的 Cloud API。
+//
+// 登录 = 用手机扫一次二维码, 把这台机器当成一台"已连接的设备"; 会话落在
+// ~/.cc2/.gateways/whatsapp.db, 之后不用再扫。
+//
+// 用法是"自问自答": 在 WhatsApp 里打开"给自己发消息"(Message yourself) 那个会话,
+// 你发的每条消息都会被这里接走喂给 claude, 回复也发回同一个会话 —— 一个人就够用,
+// 不需要第二个号、不需要 bot、不需要公网地址。
+package main
+
+import (
+	"bufio"
+	"context"
+	"database/sql"
+	"fmt"
+	"os"
+	"path/filepath"
+	"strings"
+	"sync"
+	"time"
+
+	"github.com/mdp/qrterminal/v3"
+	"go.mau.fi/whatsmeow"
+	"go.mau.fi/whatsmeow/proto/waE2E"
+	"go.mau.fi/whatsmeow/store"
+	"go.mau.fi/whatsmeow/store/sqlstore"
+	"go.mau.fi/whatsmeow/types"
+	"go.mau.fi/whatsmeow/types/events"
+	waLog "go.mau.fi/whatsmeow/util/log"
+	"google.golang.org/protobuf/proto"
+
+	_ "modernc.org/sqlite" // 纯 Go sqlite 驱动, 保持 CGO_ENABLED=0 可交叉编译
+)
+
+type waProvider struct{}
+
+func (waProvider) Kind() string { return gwWhatsApp }
+func (waProvider) Name() string { return "WhatsApp" }
+func (waProvider) MaxLen() int  { return 3800 }
+
+func waStorePath() string { return filepath.Join(gwDir(), "whatsapp.db") }
+
+func waDSN() string {
+	return "file:" + waStorePath() + "?_pragma=foreign_keys(1)&_pragma=busy_timeout(5000)"
+}
+
+// 守护进程内唯一的连接 (Send 要用到 Run 建起来的这条)
+var (
+	waMu     sync.Mutex
+	waCli    *whatsmeow.Client
+	waSentMu sync.Mutex
+	waSent   = map[string]bool{} // 自己发出去的消息 id, 用来掐断回声自激
+)
+
+func waMarkSent(id string) {
+	waSentMu.Lock()
+	defer waSentMu.Unlock()
+	if len(waSent) > 512 { // 简单封顶, 不做 LRU
+		waSent = map[string]bool{}
+	}
+	waSent[id] = true
+}
+
+func waWasSent(id string) bool {
+	waSentMu.Lock()
+	defer waSentMu.Unlock()
+	return waSent[id]
+}
+
+func waLogger() waLog.Logger { return waLog.Stdout("wa", "WARN", false) }
+
+func waContainer(ctx context.Context) (*sqlstore.Container, error) {
+	gwMkdir()
+	store.SetOSInfo("cc2", [3]uint32{2, 0, 0}) // 手机上"已连接的设备"里显示的名字
+	return sqlstore.New(ctx, "sqlite", waDSN(), waLogger())
+}
+
+// 只读地看一眼库里有没有配好的设备 —— Verify 走这条路, 因为 whatsmeow
+// 同一账号同时只能有一条连接, 校验时绝不能去抢守护进程手里那条。
+func waPairedJID() (string, error) {
+	if !exists(waStorePath()) {
+		return "", fmt.Errorf("%s", L("not paired yet — run: cc2 gw login ws", "还没配对 —— 执行: cc2 gw login ws"))
+	}
+	db, err := sql.Open("sqlite", "file:"+waStorePath()+"?mode=ro&_pragma=busy_timeout(3000)")
+	if err != nil {
+		return "", err
+	}
+	defer db.Close()
+	var jid string
+	err = db.QueryRow("SELECT jid FROM whatsmeow_device LIMIT 1").Scan(&jid)
+	if err == sql.ErrNoRows {
+		return "", fmt.Errorf("%s", L("not paired yet — run: cc2 gw login ws", "还没配对 —— 执行: cc2 gw login ws"))
+	}
+	if err != nil {
+		return "", err
+	}
+	j, err := types.ParseJID(jid)
+	if err != nil {
+		return "", err
+	}
+	return j.ToNonAD().String(), nil
+}
+
+// 自问自答用的"给自己发消息"会话 id = 自己的 JID
+func (waProvider) selfChat(c *gwCreds) (string, error) {
+	if j := c.field("jid"); j != "" {
+		return j, nil
+	}
+	return waPairedJID()
+}
+
+func (p waProvider) Login(c *gwCreds, opt map[string]string, in *bufio.Reader) error {
+	ctx := context.Background()
+	if jid, err := waPairedJID(); err == nil && opt["relogin"] == "" {
+		fmt.Printf(L("  already paired as %s (use --relogin to scan a new QR)\n",
+			"  已配对为 %s (要重扫请加 --relogin)\n"), jid)
+		c.setField("jid", jid)
+		c.allow(jid)
+		return nil
+	}
+	if opt["relogin"] != "" {
+		os.Remove(waStorePath()) // 丢掉旧设备会话, 从头扫
+	}
+
+	container, err := waContainer(ctx)
+	if err != nil {
+		return fmt.Errorf(L("cannot open the WhatsApp store: %v", "打不开 WhatsApp 会话库: %v"), err)
+	}
+	defer container.Close()
+	dev, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return err
+	}
+	cli := whatsmeow.NewClient(dev, waLogger())
+	defer cli.Disconnect()
+
+	qrCtx, cancel := context.WithTimeout(ctx, 5*time.Minute)
+	defer cancel()
+	qrChan, err := cli.GetQRChannel(qrCtx)
+	if err != nil {
+		return fmt.Errorf(L("cannot start QR pairing: %v", "无法开始扫码配对: %v"), err)
+	}
+	if err := cli.Connect(); err != nil {
+		return fmt.Errorf(L("cannot connect to WhatsApp: %v", "连不上 WhatsApp: %v"), err)
+	}
+
+	fmt.Println(L("  → on your phone: WhatsApp ▸ Settings ▸ Linked devices ▸ Link a device, then scan:",
+		"  → 手机上打开: WhatsApp ▸ 设置 ▸ 已连接的设备 ▸ 连接设备, 然后扫这个码:"))
+	for item := range qrChan {
+		switch item.Event {
+		case whatsmeow.QRChannelEventCode:
+			fmt.Println()
+			qrterminal.GenerateHalfBlock(item.Code, qrterminal.L, os.Stdout)
+			fmt.Printf(L("  (this code expires in %s; a new one will be printed)\n",
+				"  (该二维码 %s 后过期, 会自动打印新的)\n"), item.Timeout.Round(time.Second))
+		case "success":
+			jid := cli.Store.ID.ToNonAD().String()
+			fmt.Printf(L("\n  ✓ linked as %s\n", "\n  ✓ 已连接为 %s\n"), jid)
+			c.setField("jid", jid)
+			c.allow(jid)
+			if !cli.Store.LID.IsEmpty() { // 新版寻址可能用 @lid, 一并放行
+				c.allow(cli.Store.LID.ToNonAD().String())
+			}
+			return nil
+		case whatsmeow.QRChannelEventError:
+			return fmt.Errorf(L("pairing failed: %v", "配对失败: %v"), item.Error)
+		default:
+			return fmt.Errorf(L("pairing ended: %s", "配对结束: %s"), item.Event)
+		}
+	}
+	return fmt.Errorf("%s", L("pairing timed out", "配对超时"))
+}
+
+func (waProvider) Verify(c *gwCreds) (string, error) {
+	jid, err := waPairedJID()
+	if err != nil {
+		return "", err
+	}
+	// 只有 "+8613800138000@s.whatsapp.net" 的号码部分对人有意义
+	if user, _, ok := strings.Cut(jid, "@"); ok {
+		return "+" + user, nil
+	}
+	return jid, nil
+}
+
+// 自问自答: 白名单就是自己, 不用等消息。
+func (p waProvider) Pair(c *gwCreds, d time.Duration) (string, error) {
+	jid, err := p.selfChat(c)
+	if err != nil {
+		return "", err
+	}
+	fmt.Println(L("  → this gateway is self-chat: open \"Message yourself\" in WhatsApp and type there.",
+		"  → 这个网关是自问自答: 在 WhatsApp 里打开\"给自己发消息\", 在那里输入即可。"))
+	return jid, nil
+}
+
+func (waProvider) Send(c *gwCreds, chatID, text string) error {
+	waMu.Lock()
+	cli := waCli
+	waMu.Unlock()
+	if cli == nil || !cli.IsConnected() {
+		return fmt.Errorf("%s", L("WhatsApp is not connected", "WhatsApp 未连接"))
+	}
+	to, err := types.ParseJID(chatID)
+	if err != nil {
+		return err
+	}
+	resp, err := cli.SendMessage(context.Background(), to, &waE2E.Message{
+		Conversation: proto.String(text),
+	})
+	if err != nil {
+		return err
+	}
+	waMarkSent(resp.ID) // 自己发的会回声回来, 记下来别再喂给 claude
+	return nil
+}
+
+func (p waProvider) Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) error {
+	container, err := waContainer(ctx)
+	if err != nil {
+		return fmt.Errorf(L("cannot open the WhatsApp store: %v", "打不开 WhatsApp 会话库: %v"), err)
+	}
+	defer container.Close()
+	dev, err := container.GetFirstDevice(ctx)
+	if err != nil {
+		return err
+	}
+	if dev.ID == nil {
+		return fmt.Errorf("%s", L("not paired — run: cc2 gw login ws", "还没配对 —— 执行: cc2 gw login ws"))
+	}
+	cli := whatsmeow.NewClient(dev, waLogger())
+
+	// 只处理守护进程起来之后的新消息, 免得重连时把离线积压全重放一遍
+	since := time.Now()
+	cli.AddEventHandler(func(evt any) {
+		switch e := evt.(type) {
+		case *events.Connected:
+			gwLog(L("WhatsApp connected as %s", "WhatsApp 已连接: %s"), cli.Store.ID.ToNonAD())
+		case *events.Disconnected:
+			gwLog(L("WhatsApp disconnected (auto-reconnecting)", "WhatsApp 断开 (会自动重连)"))
+		case *events.LoggedOut:
+			gwLog(L("WhatsApp logged out on the phone — re-run: cc2 gw login ws --relogin",
+				"手机上解除了这台设备 —— 重新执行: cc2 gw login ws --relogin"))
+		case *events.Message:
+			if e.Info.Timestamp.Before(since) || waWasSent(e.Info.ID) {
+				return
+			}
+			text := e.Message.GetConversation()
+			if text == "" {
+				text = e.Message.GetExtendedTextMessage().GetText()
+			}
+			if text == "" { // 图片/语音等一律不接
+				return
+			}
+			onMsg(gwMsg{
+				ChatID: e.Info.Chat.ToNonAD().String(),
+				UserID: e.Info.Sender.ToNonAD().String(),
+				Text:   text,
+			})
+		}
+	})
+
+	if err := cli.Connect(); err != nil {
+		return fmt.Errorf(L("cannot connect to WhatsApp: %v", "连不上 WhatsApp: %v"), err)
+	}
+	waMu.Lock()
+	waCli = cli
+	waMu.Unlock()
+	defer func() {
+		waMu.Lock()
+		waCli = nil
+		waMu.Unlock()
+		cli.Disconnect()
+	}()
+
+	if self, err := p.selfChat(c); err == nil {
+		gwLog(L("self-chat ready — message yourself at %s", "自问自答就绪 —— 在 %s 的\"给自己发消息\"里输入"), self)
+	}
+	<-ctx.Done()
+	return nil
+}

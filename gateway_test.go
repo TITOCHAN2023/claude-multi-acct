@@ -1,0 +1,471 @@
+package main
+
+import (
+	"bufio"
+	"context"
+	"os"
+	"path/filepath"
+	"reflect"
+	"strings"
+	"sync"
+	"testing"
+	"time"
+)
+
+// 一个肯定不存在的 pid, 用来伪造"已经退出的会话"
+const deadPid = 1 << 30
+
+// ---------- 参数拆分 ----------
+
+func TestSplitGateways(t *testing.T) {
+	cases := []struct {
+		in    []string
+		kinds []string
+		rest  []string
+	}{
+		{nil, nil, []string{}},
+		{[]string{"tg"}, []string{"tg"}, []string{}},
+		{[]string{"telegram", "--resume"}, []string{"tg"}, []string{"--resume"}},
+		{[]string{"tg", "feishu", "lark", "-c"}, []string{"tg", "feishu"}, []string{"-c"}},
+		{[]string{"wa", "whatsapp"}, []string{"ws"}, []string{}},
+		// 只吃开头的; 后面出现的同名 token 原样透传给 claude
+		{[]string{"--resume", "tg"}, nil, []string{"--resume", "tg"}},
+		{[]string{"-p", "hello"}, nil, []string{"-p", "hello"}},
+	}
+	// nil 与空切片在这里等价, 只看内容
+	sameSlice := func(a, b []string) bool {
+		if len(a) != len(b) {
+			return false
+		}
+		for i := range a {
+			if a[i] != b[i] {
+				return false
+			}
+		}
+		return true
+	}
+	for _, c := range cases {
+		kinds, rest := splitGateways(c.in)
+		if !sameSlice(kinds, c.kinds) || !sameSlice(rest, c.rest) {
+			t.Errorf("splitGateways(%v) = %v, %v; want %v, %v", c.in, kinds, rest, c.kinds, c.rest)
+		}
+	}
+}
+
+func TestGwKindOf(t *testing.T) {
+	for alias, want := range map[string]string{
+		"tg": "tg", "TG": "tg", "telegram": "tg",
+		"ws": "ws", "wa": "ws", "WhatsApp": "ws",
+		"feishu": "feishu", "lark": "feishu", "fs": "feishu",
+		"nope": "", "": "",
+	} {
+		if got := gwKindOf(alias); got != want {
+			t.Errorf("gwKindOf(%q) = %q, want %q", alias, got, want)
+		}
+	}
+}
+
+// 网关别名不能被拿去当账号名, 否则 `cc2 <账号> tg` 有歧义
+func TestGatewayAliasesAreReserved(t *testing.T) {
+	for alias := range gwAliases {
+		if err := validName(alias); err == nil {
+			t.Errorf("account name %q should be reserved", alias)
+		}
+	}
+	for _, v := range []string{"gw", "gateway"} {
+		if err := validName(v); err == nil {
+			t.Errorf("account name %q should be reserved", v)
+		}
+	}
+}
+
+// ---------- 凭证 ----------
+
+func TestCredsAllowlist(t *testing.T) {
+	c := &gwCreds{Kind: "tg"}
+	if c.allows("1") {
+		t.Fatal("empty allowlist should allow nobody")
+	}
+	c.allow("1")
+	c.allow("1") // 幂等
+	c.allow("")  // 空 id 不入名单
+	if len(c.Allowed) != 1 || !c.allows("1") {
+		t.Fatalf("allowlist = %v, want [1]", c.Allowed)
+	}
+}
+
+func TestCredsRoundTripAndPerms(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	c := &gwCreds{Kind: "tg", Label: "@bot", Allowed: []string{"42"}}
+	c.setField("token", "s3cret")
+	if err := saveCreds(c); err != nil {
+		t.Fatal(err)
+	}
+	fi, err := os.Stat(gwCredPath("tg"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if fi.Mode().Perm() != 0o600 { // 里面是 bot token, 不能让别人读
+		t.Errorf("creds perm = %o, want 600", fi.Mode().Perm())
+	}
+	got, err := loadCreds("tg")
+	if err != nil {
+		t.Fatal(err)
+	}
+	if got.field("token") != "s3cret" || got.Label != "@bot" || !got.allows("42") {
+		t.Errorf("round-trip mismatch: %+v", got)
+	}
+	if _, err := loadCreds("feishu"); err == nil {
+		t.Error("loadCreds on a missing gateway should fail")
+	}
+}
+
+// ---------- 挂载点 ----------
+
+func TestAttachLifecycle(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	live := gwAttach{Account: "a", Cwd: "/tmp/a", Pid: os.Getpid()}
+	dead := gwAttach{Account: "b", Cwd: "/tmp/b", Pid: deadPid}
+
+	addAttach("tg", live)
+	addAttach("tg", dead)
+	if got := readAttach("tg"); len(got) != 2 {
+		t.Fatalf("readAttach = %d entries, want 2", len(got))
+	}
+	// 死掉的会话在读取时就被过滤, prune 会把它从盘上抹掉
+	got := pruneAttach("tg")
+	if len(got) != 1 || got[0].Account != "a" {
+		t.Fatalf("pruneAttach = %+v, want only the live one", got)
+	}
+	if len(readAttach("tg")) != 1 {
+		t.Error("prune should have rewritten the file")
+	}
+	// 同一 pid 再注册 = 覆盖, 不重复
+	addAttach("tg", gwAttach{Account: "a2", Cwd: "/tmp/a2", Pid: os.Getpid()})
+	if got := liveAttach("tg"); len(got) != 1 || got[0].Account != "a2" {
+		t.Fatalf("re-attach should replace same pid, got %+v", got)
+	}
+}
+
+func TestAttachKeyDistinguishesAccountAndDir(t *testing.T) {
+	a := gwAttach{Account: "x", Cwd: "/p/one"}
+	b := gwAttach{Account: "x", Cwd: "/p/two"}
+	c := gwAttach{Account: "y", Cwd: "/p/one"}
+	if a.key() == b.key() || a.key() == c.key() {
+		t.Errorf("keys should differ: %q %q %q", a.key(), b.key(), c.key())
+	}
+}
+
+// ---------- 硬门槛 ----------
+
+func TestPreflightRejectsUnloggedAndEmptyAllowlist(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+
+	if err := gwPreflight([]string{"tg"}); err == nil {
+		t.Error("preflight should fail when the gateway is not logged in")
+	} else if !strings.Contains(err.Error(), "gw login") {
+		t.Errorf("error should tell the user how to log in, got: %v", err)
+	}
+	// 有凭证但白名单为空 -> 仍然拒绝 (没人能用它)
+	saveCreds(&gwCreds{Kind: "ws", Label: "+1"})
+	if err := gwPreflight([]string{"ws"}); err == nil {
+		t.Error("preflight should fail on an empty allowlist")
+	}
+	if err := gwPreflight([]string{"nope"}); err == nil {
+		t.Error("preflight should fail on an unknown gateway")
+	}
+}
+
+// ---------- 桥接到 claude ----------
+
+// 装一个假的 claude 到 PATH 最前面, body 是 sh 脚本内容
+func stubClaude(t *testing.T, body string) string {
+	t.Helper()
+	dir := t.TempDir()
+	p := filepath.Join(dir, "claude")
+	if err := os.WriteFile(p, []byte("#!/bin/sh\n"+body+"\n"), 0o755); err != nil {
+		t.Fatal(err)
+	}
+	t.Setenv("PATH", dir+string(os.PathListSeparator)+os.Getenv("PATH"))
+	return dir
+}
+
+func TestGwAskSuccess(t *testing.T) {
+	dir := stubClaude(t, `printf '{"type":"result","result":"pong","session_id":"sid-42"}'`)
+	reply, sid, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "pong" {
+		t.Errorf("reply = %q, want pong", reply)
+	}
+	if sid != "sid-42" { // 以 claude 返回的 session_id 为准
+		t.Errorf("session id = %q, want sid-42", sid)
+	}
+}
+
+// 首轮不带 --resume 而是 --session-id; 后续轮才 --resume
+func TestGwAskSessionFlags(t *testing.T) {
+	dir := stubClaude(t, `echo "$@" > "$CC2_ARGS_FILE"; printf '{"type":"result","result":"ok","session_id":"s1"}'`)
+	argsFile := filepath.Join(dir, "args")
+	t.Setenv("CC2_ARGS_FILE", argsFile)
+
+	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "hi", gwSteps, nil); err != nil {
+		t.Fatal(err)
+	}
+	first, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(first), "--session-id") || strings.Contains(string(first), "--resume") {
+		t.Errorf("first turn args = %q, want --session-id and no --resume", first)
+	}
+
+	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "s1", "hi again", gwSteps, nil); err != nil {
+		t.Fatal(err)
+	}
+	second, _ := os.ReadFile(argsFile)
+	if !strings.Contains(string(second), "--resume s1") {
+		t.Errorf("second turn args = %q, want --resume s1", second)
+	}
+	// headless 绝不能带 --remote-control (那是交互式的开关)
+	if strings.Contains(string(second), "--remote-control") {
+		t.Error("gateway must not pass --remote-control to headless claude")
+	}
+}
+
+// skip 开关要传给 headless, rc 开关不能传
+func TestGwClaudeFlagsHonoursSkipNotRC(t *testing.T) {
+	dir := t.TempDir()
+	if got := gwClaudeFlags(dir); len(got) != 0 {
+		t.Errorf("no flag files -> %v, want empty", got)
+	}
+	os.WriteFile(flagFileSkip(dir), nil, 0o644)
+	os.WriteFile(flagFileRC(dir), nil, 0o644)
+	got := gwClaudeFlags(dir)
+	if !reflect.DeepEqual(got, []string{"--dangerously-skip-permissions"}) {
+		t.Errorf("flags = %v, want only --dangerously-skip-permissions", got)
+	}
+}
+
+func TestGwAskFailureSurfacesStderr(t *testing.T) {
+	dir := stubClaude(t, `echo "boom: not authenticated" >&2; exit 1`)
+	_, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, nil)
+	if err == nil {
+		t.Fatal("expected an error")
+	}
+	if !strings.Contains(err.Error(), "boom") {
+		t.Errorf("error should carry claude's stderr, got: %v", err)
+	}
+}
+
+func TestGwAskRunsInAttachDirWithConfigDir(t *testing.T) {
+	stubClaude(t, `printf '{"type":"result","result":"'"$PWD|${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
+	work := t.TempDir()
+	reply, _, err := gwAsk(gwAttach{Cwd: work, FlagDir: work, ConfigDir: "/acct/x"}, "", "p", gwSteps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	// macOS 会把 /var 解析成 /private/var, 只比对后缀
+	if !strings.HasSuffix(reply, "|/acct/x") || !strings.Contains(reply, filepath.Base(work)) {
+		t.Errorf("reply = %q, want cwd=%s and CLAUDE_CONFIG_DIR=/acct/x", reply, work)
+	}
+}
+
+// 默认账号: 不设 CLAUDE_CONFIG_DIR
+func TestGwAskDefaultAccountLeavesConfigDirUnset(t *testing.T) {
+	dir := stubClaude(t, `printf '{"type":"result","result":"'"${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
+	t.Setenv("CLAUDE_CONFIG_DIR", "/should/be/stripped")
+	reply, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir, ConfigDir: ""}, "", "p", gwSteps, nil)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if reply != "none" {
+		t.Errorf("CLAUDE_CONFIG_DIR = %q, want unset", reply)
+	}
+}
+
+// ---------- 守护进程消息处理 ----------
+
+type fakeSend struct{ chat, text string }
+
+type fakeProvider struct {
+	mu   sync.Mutex
+	sent []fakeSend
+}
+
+func (f *fakeProvider) Kind() string { return "tg" }
+func (f *fakeProvider) Name() string { return "Fake" }
+func (f *fakeProvider) MaxLen() int  { return 10 } // 故意很小, 用来验证分片
+func (f *fakeProvider) Login(*gwCreds, map[string]string, *bufio.Reader) error {
+	return nil
+}
+func (f *fakeProvider) Verify(*gwCreds) (string, error)              { return "fake", nil }
+func (f *fakeProvider) Pair(*gwCreds, time.Duration) (string, error) { return "", errGwNoPair }
+func (f *fakeProvider) Run(context.Context, *gwCreds, func(gwMsg)) error {
+	return nil
+}
+func (f *fakeProvider) Send(_ *gwCreds, chat, text string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, fakeSend{chat, text})
+	return nil
+}
+
+// all 返回每一次 Send 调用 (长回复会被切成多次)
+func (f *fakeProvider) all() []fakeSend {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	return append([]fakeSend(nil), f.sent...)
+}
+
+// text 把所有分片拼回完整回复, 便于断言内容
+func (f *fakeProvider) text() string {
+	var b strings.Builder
+	for _, s := range f.all() {
+		b.WriteString(s.text)
+	}
+	return b.String()
+}
+
+func newTestDaemon(t *testing.T, c *gwCreds) (*gwDaemon, *fakeProvider) {
+	t.Helper()
+	p := &fakeProvider{}
+	return &gwDaemon{kind: "tg", prov: p, creds: c, state: loadGwState("tg")}, p
+}
+
+func TestHandleRejectsUnauthorizedChat(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	dir := stubClaude(t, `printf '{"type":"result","result":"SHOULD NOT RUN","session_id":"s"}'`)
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"trusted"}})
+	d.handle(gwMsg{ChatID: "stranger", Text: "rm -rf /"})
+	if got := p.all(); len(got) != 0 {
+		t.Errorf("unauthorized chat got a reply: %v", got)
+	}
+}
+
+func TestHandlePrefixGate(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	dir := stubClaude(t, `printf '{"type":"result","result":"ran","session_id":"s"}'`)
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}, Prefix: "cc"})
+	d.handle(gwMsg{ChatID: "me", Text: "just a personal note"})
+	if got := p.all(); len(got) != 0 {
+		t.Fatalf("message without the prefix should be ignored, got %v", got)
+	}
+	d.handle(gwMsg{ChatID: "me", Text: "cc do the thing"})
+	if got := p.all(); len(got) == 0 {
+		t.Fatal("prefixed message should reach claude")
+	}
+}
+
+func TestHandleWithNoLiveSessionTellsUser(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+	d.handle(gwMsg{ChatID: "me", Text: "hello"})
+	got := p.text()
+	if !strings.Contains(got, "cc2") {
+		t.Errorf("should explain how to start a session, got %q", got)
+	}
+}
+
+func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	dir := stubClaude(t, `printf '{"type":"result","result":"hi there","session_id":"sid-9"}'`)
+	addAttach("tg", gwAttach{Account: "acct", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+	d.handle(gwMsg{ChatID: "me", Text: "hello"})
+
+	if got := p.text(); !strings.Contains(got, "hi there") {
+		t.Errorf("reply not delivered: %q", got)
+	}
+	at, _, ok := d.targetFor("me")
+	if !ok {
+		t.Fatal("expected a live target")
+	}
+	if sid := d.state.Sessions[d.sessKey("me", at)]; sid != "sid-9" {
+		t.Errorf("stored session = %q, want sid-9", sid)
+	}
+}
+
+func TestCommandsTargetsUseAndNew(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	dir := stubClaude(t, `printf '{"type":"result","result":"ok","session_id":"sid-1"}'`)
+	one, two := t.TempDir(), t.TempDir()
+	// 两个挂载点都得"活着", 用本进程 pid 不行(会被同 pid 覆盖), 所以直接写文件
+	writeAttach("tg", []gwAttach{
+		{Account: "one", Cwd: one, FlagDir: dir, Pid: os.Getpid()},
+		{Account: "two", Cwd: two, FlagDir: dir, Pid: os.Getppid()},
+	})
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+
+	d.handle(gwMsg{ChatID: "me", Text: "/targets"})
+	if got := p.text(); !strings.Contains(got, "one") || !strings.Contains(got, "two") {
+		t.Errorf("/targets should list both, got %q", got)
+	}
+	// 默认路由到最近挂上的那个
+	at, _, _ := d.targetFor("me")
+	if at.Account != "two" {
+		t.Errorf("default target = %q, want the most recent (two)", at.Account)
+	}
+	d.handle(gwMsg{ChatID: "me", Text: "/use 1"})
+	if at, _, _ := d.targetFor("me"); at.Account != "one" {
+		t.Errorf("after /use 1 target = %q, want one", at.Account)
+	}
+	// /new 清掉该 chat 在当前目标上的会话
+	d.handle(gwMsg{ChatID: "me", Text: "talk"})
+	at, _, _ = d.targetFor("me")
+	if d.state.Sessions[d.sessKey("me", at)] == "" {
+		t.Fatal("expected a session to be recorded")
+	}
+	d.handle(gwMsg{ChatID: "me", Text: "/new"})
+	if d.state.Sessions[d.sessKey("me", at)] != "" {
+		t.Error("/new should clear the stored session")
+	}
+}
+
+// 不认识的 /xxx 要原样交给 claude —— claude 自己有斜杠命令
+func TestUnknownSlashCommandGoesToClaude(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	dir := stubClaude(t, `printf '{"type":"result","result":"claude saw it","session_id":"s"}'`)
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+	d.handle(gwMsg{ChatID: "me", Text: "/compact"})
+	if got := p.text(); !strings.Contains(got, "claude saw it") {
+		t.Errorf("unknown slash command should reach claude, got %q", got)
+	}
+}
+
+// 超长回复要按平台上限切片发送
+func TestSendChunksLongText(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+	d.send("me", strings.Repeat("x", 25)) // MaxLen=10 -> 3 片
+	if got := p.all(); len(got) != 3 {
+		t.Errorf("chunks = %d, want 3 (%v)", len(got), got)
+	}
+}
+
+func TestSendEmptyTextStillSendsSomething(t *testing.T) {
+	t.Setenv("CMA_HOME", t.TempDir())
+	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
+	d.send("me", "   ")
+	if got := p.text(); strings.TrimSpace(got) == "" {
+		t.Errorf("empty reply should still send a placeholder, got %q", got)
+	}
+}
+
+func TestNewUUIDFormat(t *testing.T) {
+	seen := map[string]bool{}
+	for i := 0; i < 100; i++ {
+		u := newUUID()
+		if len(u) != 36 || u[14] != '4' {
+			t.Fatalf("bad uuid v4: %q", u)
+		}
+		if seen[u] {
+			t.Fatalf("duplicate uuid: %q", u)
+		}
+		seen[u] = true
+	}
+}

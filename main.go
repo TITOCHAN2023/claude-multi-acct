@@ -1,11 +1,12 @@
 // cc2 — 官网多账号并行 / 轮询工具 (Go 重写版)
 //
 // 机制(从 claude 二进制反查确认, v2.1.216):
-//   凭证服务名 = "Claude Code-credentials" + (未设 CLAUDE_CONFIG_DIR 时为空
-//                                            / 设了则加 "-<sha256(dir)[:8]>")
-//   -> 每个 CLAUDE_CONFIG_DIR 拿到独立 Keychain 凭证, 天然隔离, 可并行。
-//   -> 不设 CLAUDE_CONFIG_DIR 的默认账号(cc)永远是 "Claude Code-credentials",
-//      本工具任何路径都不写它 —— "垫底"的结构性保证。
+//
+//	凭证服务名 = "Claude Code-credentials" + (未设 CLAUDE_CONFIG_DIR 时为空
+//	                                         / 设了则加 "-<sha256(dir)[:8]>")
+//	-> 每个 CLAUDE_CONFIG_DIR 拿到独立 Keychain 凭证, 天然隔离, 可并行。
+//	-> 不设 CLAUDE_CONFIG_DIR 的默认账号(cc)永远是 "Claude Code-credentials",
+//	   本工具任何路径都不写它 —— "垫底"的结构性保证。
 //
 // 铁律: 任何解析失败 -> 不设 CLAUDE_CONFIG_DIR -> 回落默认账号, 绝不留下损坏状态。
 package main
@@ -73,6 +74,10 @@ var reserved = map[string]bool{
 	"use": true, "restore": true, "sessions": true, "ps": true,
 	"watch": true, "setlanguage": true, "lang": true, "version": true,
 	"help": true, "-h": true, "--help": true,
+	// 网关: 子命令与各网关别名, 否则 `cc2 <账号> tg` 会有歧义
+	"gw": true, "gateway": true,
+	"tg": true, "telegram": true, "ws": true, "wa": true, "whatsapp": true,
+	"feishu": true, "lark": true, "fs": true,
 }
 
 var nameRe = regexp.MustCompile(`^[A-Za-z0-9._-]+$`)
@@ -421,18 +426,30 @@ func execClaude(configDir, flagDir string, passArgs []string) {
 }
 
 // 回落默认账号(垫底): 不设 CLAUDE_CONFIG_DIR, 用默认账号的开关
-func runDefault(args []string) { execClaude("", cmaHome(), args) }
+func runDefault(args []string) {
+	kinds, rest := splitGateways(args)
+	runDefaultWith(kinds, rest)
+}
 
-// 启动指定账号
+// kinds/rest 已拆分好的版本 (给已经调用过 splitGateways 的调用方复用)
+func runDefaultWith(kinds, args []string) {
+	gwStartFor(kinds, "default", "", cmaHome())
+	execClaude("", cmaHome(), args)
+}
+
+// 启动指定账号。参数头部若是网关别名 (tg/ws/feishu) 则先接入网关再 exec claude;
+// 网关没提前登录好 -> 直接 die, 不回落。
 func launch(name string, args []string) {
+	kinds, rest := splitGateways(args)
 	dir := accountDir(name)
 	if name == "" || !isDir(dir) {
 		fmt.Fprintf(os.Stderr, L("cc2: unknown account '%s' — falling back to the default account\n",
 			"cc2: 未知账号 '%s' —— 回落默认账号(垫底)\n"), name)
-		runDefault(args)
+		runDefaultWith(kinds, rest)
 		return
 	}
-	execClaude(dir, dir, args)
+	gwStartFor(kinds, name, dir, dir)
+	execClaude(dir, dir, rest)
 }
 
 // ---------- 子命令 ----------
@@ -925,6 +942,7 @@ func cmdHelp() {
 
   cc2 add <name> [--global]  add an account and log in; --global shares global settings
   cc2 <name> [args...]       launch claude as that account (args pass through, e.g. --resume)
+  cc2 <name> tg|ws|feishu    same, and attach that chat gateway to the session
   cc2 next [args...]         rotate: auto-pick the next account to spread usage
   cc2 link <name>           switch to [global]: symlink skills/plugins/settings into ~/.claude
   cc2 unlink <name>         switch to [isolated]: remove those symlinks, restore from backup
@@ -938,6 +956,8 @@ func cmdHelp() {
   cc2 sessions              list all in-use claude sessions (account/project/title/busy)
   cc2 watch [interval_s] [threshold%]  daemon: watch default account, auto-switch near threshold (95%)
   cc2 watch stop | status             stop the running watch daemon / show its status
+  cc2 gw login <tg|ws|feishu>         log in a chat gateway (see: cc2 gw help)
+  cc2 gw ls | test | stop | log       manage gateways
   cc2 setlanguage <english|chinese>   set UI language
   cc2 version               show version
   cc2 help                  this help
@@ -955,6 +975,7 @@ Notes:
 
   cc2 add <名字> [--global]  新增账号并交互登录; --global 直接共享全局设置
   cc2 <名字> [参数...]        以该账号启动 claude (参数原样透传, 如 --resume)
+  cc2 <名字> tg|ws|feishu     同上, 并把该聊天网关接入这次会话
   cc2 next [参数...]          轮询: 自动挑下一个账号启动, 均摊用量
   cc2 link <名字>            切到[全局]: 软链 skills/plugins/settings 等子项到 ~/.claude
   cc2 unlink <名字>          切回[独立]: 删除这些软链, 从备份恢复
@@ -968,6 +989,8 @@ Notes:
   cc2 sessions              列出所有正在使用的 claude session (账号/项目/标题/忙闲)
   cc2 watch [间隔s] [阈值%]  常驻监测默认账号, 逼近阈值(默认95%)自动切下一个账号
   cc2 watch stop | status   停止正在运行的 watch / 查看其状态
+  cc2 gw login <tg|ws|feishu>  登录聊天网关 (详见: cc2 gw help)
+  cc2 gw ls | test | stop | log  管理网关
   cc2 setlanguage <english|chinese>   设置界面语言
   cc2 version               显示版本
   cc2 help                  本帮助
@@ -995,9 +1018,10 @@ func main() {
 		rest = args[1:]
 	}
 	loadLang()
-	// version/help 不触发初始化; 其余命令先做首次引导(仅库空时动作)
+	// version/help/网关 不触发初始化; 其余命令先做首次引导(仅库空时动作)。
+	// gw 尤其不能碰: 守护进程是后台起的, 不该在那里悄悄动账号库和 keychain。
 	switch verb {
-	case "version", "-v", "--version", "help", "-h", "--help", "":
+	case "version", "-v", "--version", "help", "-h", "--help", "", "gw", "gateway":
 	default:
 		maybeInit()
 	}
@@ -1024,6 +1048,8 @@ func main() {
 		cmdSessions()
 	case "watch":
 		cmdWatch(rest)
+	case "gw", "gateway":
+		cmdGw(rest)
 	case "setlanguage", "lang":
 		cmdSetLanguage(rest)
 	case "version", "-v", "--version":
