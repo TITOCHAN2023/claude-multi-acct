@@ -109,11 +109,25 @@ func gwTransport(c *gwCreds) *http.Transport {
 	return tr
 }
 
+// 按"代理设置 + 超时"缓存 client。长轮询每 25 秒调一次, 每次新建 Transport
+// 就等于丢掉连接池、每轮重做一次 TLS 握手。
+var (
+	gwClientMu sync.Mutex
+	gwClients  = map[string]*http.Client{}
+)
+
 func gwHTTPClient(c *gwCreds, timeout time.Duration) *http.Client {
+	key := normProxy(c.Proxy) + "|" + timeout.String()
+	gwClientMu.Lock()
+	defer gwClientMu.Unlock()
+	if cl, ok := gwClients[key]; ok {
+		return cl
+	}
 	cl := &http.Client{Timeout: timeout}
 	if tr := gwTransport(c); tr != nil {
 		cl.Transport = tr
 	}
+	gwClients[key] = cl
 	return cl
 }
 
@@ -228,12 +242,8 @@ func saveCreds(c *gwCreds) error {
 	if c.CreatedAt == "" {
 		c.CreatedAt = time.Now().Format(time.RFC3339)
 	}
-	b, err := json.MarshalIndent(c, "", "  ")
-	if err != nil {
-		return err
-	}
 	// 0600: 里面是 bot token / app secret
-	return os.WriteFile(gwCredPath(c.Kind), b, 0o600)
+	return writeJSON(gwCredPath(c.Kind), c, 0o600)
 }
 
 // ---------- provider 接口 ----------
@@ -248,7 +258,6 @@ type gwMsg struct {
 var errGwNoPair = errors.New("pairing not supported")
 
 type gwProvider interface {
-	Kind() string
 	Name() string // 展示名
 	MaxLen() int  // 单条消息最大长度
 
@@ -260,6 +269,8 @@ type gwProvider interface {
 	Pair(c *gwCreds, d time.Duration) (string, error)
 	// Send 往某个 chat 发文本。
 	Send(c *gwCreds, chatID, text string) error
+	// SendFile 把本地文件(图片/PDF)发到某个 chat。
+	SendFile(c *gwCreds, chatID, path, caption string) error
 	// Run 阻塞收消息, 每条调用 onMsg; ctx 取消即退出。
 	Run(ctx context.Context, c *gwCreds, onMsg func(gwMsg)) error
 }
@@ -281,7 +292,6 @@ func gwProviderOf(kind string) gwProvider {
 type gwAttach struct {
 	Account   string `json:"account"`    // 展示名; "default" = 垫底账号
 	ConfigDir string `json:"config_dir"` // 传给 claude 的 CLAUDE_CONFIG_DIR ("" = 默认账号)
-	FlagDir   string `json:"flag_dir"`   // 启动开关标记所在目录
 	Cwd       string `json:"cwd"`
 	Pid       int    `json:"pid"` // 被 exec 成 claude 的那个 pid; 后台挂载点为 0
 	Started   string `json:"started"`
@@ -329,8 +339,7 @@ func readAttach(kind string) []gwAttach {
 
 func writeAttach(kind string, list []gwAttach) {
 	gwMkdir()
-	b, _ := json.MarshalIndent(list, "", "  ")
-	os.WriteFile(gwAttachPath(kind), b, 0o600)
+	writeJSON(gwAttachPath(kind), list, 0o600)
 }
 
 // 只保留进程还活着的挂载点
@@ -415,20 +424,12 @@ func loadGwState(kind string) *gwState {
 
 func (s *gwState) save(kind string) {
 	gwMkdir()
-	b, _ := json.MarshalIndent(s, "", "  ")
-	os.WriteFile(gwStatePath(kind), b, 0o600)
+	writeJSON(gwStatePath(kind), s, 0o600)
 }
 
 // ---------- 守护进程存活 / 拉起 ----------
 
-func gwPid(kind string) int {
-	b, err := os.ReadFile(gwPidPath(kind))
-	if err != nil {
-		return 0
-	}
-	pid, _ := strconv.Atoi(strings.TrimSpace(string(b)))
-	return pid
-}
+func gwPid(kind string) int { return readPidFile(gwPidPath(kind)) }
 
 func gwRunning(kind string) bool { return processAlive(gwPid(kind)) }
 
@@ -513,42 +514,64 @@ func gwEnsureDaemon(kind string) error {
 // ---------- 启动前的硬门槛 ----------
 
 // gwPreflight: 校验每个网关都已登录且活体可用。任何一个不过 -> 返回错误(调用方直接 die, 不回落)。
-func gwPreflight(kinds []string) error {
-	for _, k := range kinds {
+// 每个网关的校验都是一次网络往返, 挂多个时串行做等于把往返数叠加到启动路径上。
+// 返回解析好的凭证, 省得后面再读一遍同一个文件。
+func gwPreflight(kinds []string) (map[string]*gwCreds, error) {
+	type res struct {
+		creds *gwCreds
+		err   error
+	}
+	out := make([]res, len(kinds))
+	var wg sync.WaitGroup
+	for i, k := range kinds {
 		p := gwProviderOf(k)
 		if p == nil {
-			return fmt.Errorf(L("unknown gateway %q", "未知网关 %q"), k)
+			return nil, fmt.Errorf(L("unknown gateway %q", "未知网关 %q"), k)
 		}
 		c, err := loadCreds(k)
 		if err != nil {
-			return fmt.Errorf(L("gateway %s is not logged in — run: cc2 gw login %s",
+			return nil, fmt.Errorf(L("gateway %s is not logged in — run: cc2 gw login %s",
 				"网关 %s 未登录 —— 先执行: cc2 gw login %s"), p.Name(), k)
 		}
-		label, err := p.Verify(c)
-		if err != nil {
-			return fmt.Errorf(L("gateway %s credentials are invalid (%v) — re-login: cc2 gw login %s",
-				"网关 %s 凭证失效 (%v) —— 重新登录: cc2 gw login %s"), p.Name(), err, k)
-		}
-		if len(c.Allowed) == 0 {
-			return fmt.Errorf(L("gateway %s has an empty allowlist — nobody could talk to it; add one: cc2 gw allow %s <chat-id>",
-				"网关 %s 白名单为空 —— 没人能用它; 先添加: cc2 gw allow %s <chat-id>"), p.Name(), k)
-		}
-		if label != "" && label != c.Label {
-			c.Label = label
-			saveCreds(c)
-		}
+		wg.Add(1)
+		go func(i int, k string, p gwProvider, c *gwCreds) {
+			defer wg.Done()
+			label, err := p.Verify(c)
+			switch {
+			case err != nil:
+				out[i] = res{err: fmt.Errorf(L("gateway %s credentials are invalid (%v) — re-login: cc2 gw login %s",
+					"网关 %s 凭证失效 (%v) —— 重新登录: cc2 gw login %s"), p.Name(), err, k)}
+			case len(c.Allowed) == 0:
+				out[i] = res{err: fmt.Errorf(L("gateway %s has an empty allowlist — nobody could talk to it; add one: cc2 gw allow %s <chat-id>",
+					"网关 %s 白名单为空 —— 没人能用它; 先添加: cc2 gw allow %s <chat-id>"), p.Name(), k)}
+			default:
+				if label != "" && label != c.Label {
+					c.Label = label
+					saveCreds(c)
+				}
+				out[i] = res{creds: c}
+			}
+		}(i, k, p, c)
 	}
-	return nil
+	wg.Wait()
+
+	creds := map[string]*gwCreds{}
+	for i, r := range out {
+		if r.err != nil {
+			return nil, r.err
+		}
+		creds[kinds[i]] = r.creds
+	}
+	return creds, nil
 }
 
 // gwAttachAll: 在 exec claude 之前注册挂载点并拉起各网关守护进程。
 // account 为展示名; configDir=""/flagDir 与 execClaude 保持一致。
-func gwAttachAll(kinds []string, account, configDir, flagDir string) gwAttach {
+func gwAttachAll(kinds []string, creds map[string]*gwCreds, account, configDir string) gwAttach {
 	cwd, _ := os.Getwd()
 	at := gwAttach{
 		Account:   account,
 		ConfigDir: configDir,
-		FlagDir:   flagDir,
 		Cwd:       cwd,
 		Pid:       os.Getpid(), // syscall.Exec 后仍是这个 pid
 		Started:   time.Now().Format(time.RFC3339),
@@ -561,7 +584,7 @@ func gwAttachAll(kinds []string, account, configDir, flagDir string) gwAttach {
 			die(L("failed to start the %s gateway: %v", "启动 %s 网关失败: %v"), p.Name(), err)
 		}
 		label := ""
-		if c, _ := loadCreds(k); c != nil {
+		if c := creds[k]; c != nil {
 			label = c.Label
 		}
 		fmt.Fprintf(os.Stderr, L("▶ gateway %s attached (%s) — account %s, dir %s\n",
@@ -591,14 +614,15 @@ func splitGateways(args []string) ([]string, []string) {
 
 // gwStartFor: 启动路径统一入口 —— 过硬门槛、挂载、生成会话内插件。
 // 返回要额外传给 claude 的参数 (--plugin-dir), 让聊天消息能直接进这个会话。
-func gwStartFor(kinds []string, account, configDir, flagDir string) []string {
+func gwStartFor(kinds []string, account, configDir string) []string {
 	if len(kinds) == 0 {
 		return nil
 	}
-	if err := gwPreflight(kinds); err != nil {
+	creds, err := gwPreflight(kinds)
+	if err != nil {
 		die("%v", err)
 	}
-	at := gwAttachAll(kinds, account, configDir, flagDir)
+	at := gwAttachAll(kinds, creds, account, configDir)
 
 	if os.Getenv("CMA_GW_NO_PLUGIN") != "" {
 		fmt.Fprintln(os.Stderr, L("  (CMA_GW_NO_PLUGIN set — chat goes to a separate headless session)",
@@ -612,28 +636,23 @@ func gwStartFor(kinds []string, account, configDir, flagDir string) []string {
 
 	// 只要有一个网关选了 channel 模式, 这次会话就整体走 channel
 	channel := false
-	for _, k := range kinds {
-		if c, err := loadCreds(k); err == nil && c.mode() == gwModeChannel {
+	for _, c := range creds {
+		if c.mode() == gwModeChannel {
 			channel = true
 		}
 	}
 	if channel {
-		if err := ensureChannelPlugin(configDir, self); err != nil {
-			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
-				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
-			channel = false
-		} else if settings, err := channelSettings(); err != nil {
-			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
-				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
-			channel = false
-		} else {
+		if args, err := channelArgs(configDir, self); err == nil {
 			fmt.Fprintln(os.Stderr, L("  chat messages arrive as native channel messages in THIS session",
 				"  聊天消息会作为原生 channel 消息进入本会话"))
-			return append([]string{"--settings", settings}, channelLaunchArgs()...)
+			return args
+		} else {
+			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
+				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
 		}
 	}
 
-	dir, err := writeGatewayPlugin(kinds, at.key(), self, false)
+	dir, err := writeGatewayPlugin(kinds, at.key(), self)
 	if err != nil {
 		// 插件生成失败不该挡住启动 —— 大不了退回 headless
 		fmt.Fprintf(os.Stderr, L("cc2: could not build the session plugin (%v); chat will use a separate headless session\n",
@@ -664,14 +683,7 @@ func gwClaudeFlags(flagDir string) []string {
 	return f
 }
 
-func gwTimeout() time.Duration {
-	if v := os.Getenv("CMA_GW_TIMEOUT"); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSuffix(v, "s")); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return 10 * time.Minute
-}
+func gwTimeout() time.Duration { return envSeconds("CMA_GW_TIMEOUT", 10*time.Minute) }
 
 // gwAsk 在挂载点的账号 + 目录下跑一次 headless claude, 走 stream-json 边跑边汇报。
 // sessionID 为空则新建会话; onStep 为 nil 表示只要最终答案。
@@ -683,7 +695,7 @@ func gwAsk(at gwAttach, sessionID, prompt, verbosity, name string, onStep func(s
 	}
 	// stream-json 才有 thinking / tool_use 这些中间事件; --verbose 是它的前置要求
 	args := []string{"-p", "--output-format", "stream-json", "--verbose"}
-	args = append(args, gwClaudeFlags(at.FlagDir)...)
+	args = append(args, gwClaudeFlags(flagDirOf(at.Account))...)
 	if sessionID == "" {
 		sessionID = newUUID()
 		args = append(args, "--session-id", sessionID)
@@ -701,18 +713,7 @@ func gwAsk(at gwAttach, sessionID, prompt, verbosity, name string, onStep func(s
 	cmd := exec.CommandContext(ctx, path, args...)
 	cmd.Dir = at.Cwd
 
-	var newEnv []string
-	for _, e := range os.Environ() {
-		key, _, _ := strings.Cut(e, "=")
-		if providerVars[key] || key == "CLAUDE_CONFIG_DIR" {
-			continue
-		}
-		newEnv = append(newEnv, e)
-	}
-	if at.ConfigDir != "" {
-		newEnv = append(newEnv, "CLAUDE_CONFIG_DIR="+at.ConfigDir)
-	}
-	cmd.Env = newEnv
+	cmd.Env = claudeEnv(at.ConfigDir)
 
 	stdout, err := cmd.StdoutPipe()
 	if err != nil {
@@ -802,7 +803,8 @@ func (d *gwDaemon) send(chat, text string) {
 
 // 当前 chat 的目标挂载点
 func (d *gwDaemon) targetFor(chat string) (gwAttach, []gwAttach, bool) {
-	live := pruneAttach(d.kind)
+	// 这里只读: 清理由巡检 goroutine 定期做, 每条消息都重写一遍挂载点文件不划算
+	live := liveAttach(d.kind)
 	if len(live) == 0 {
 		return gwAttach{}, nil, false
 	}
@@ -932,12 +934,8 @@ func (d *gwDaemon) sendFiles(chat string, paths []string) {
 	if len(paths) == 0 {
 		return
 	}
-	sender, ok := d.prov.(gwFileSender)
-	if !ok {
-		return
-	}
 	for _, p := range paths {
-		if err := sender.SendFile(d.creds, chat, p, ""); err != nil {
+		if err := d.prov.SendFile(d.creds, chat, p, ""); err != nil {
 			gwLog(L("sending %s failed: %v", "回传 %s 失败: %v"), filepath.Base(p), err)
 			continue
 		}
@@ -1068,7 +1066,7 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 			return true
 		}
 		d.mu.Lock()
-		d.creds.Verbosity = v
+		gwSettings["verbosity"].set(d.creds, v)
 		err := saveCreds(d.creds)
 		d.mu.Unlock()
 		if err != nil {
@@ -1090,6 +1088,30 @@ func (d *gwDaemon) command(chat, text string, at gwAttach, live []gwAttach, ok b
 		return true
 	}
 	return false // 不认识的 /xxx 原样交给 claude (它自己有 /命令)
+}
+
+// pruneState 丢掉已经不存在的挂载点对应的会话与路由。
+// 不裁的话 state.json 只增不减: 每从聊天里用过一个目录就留一条, 且每次新会话
+// 都要把整份重写一遍。
+func (d *gwDaemon) pruneState(live map[string]bool) {
+	d.mu.Lock()
+	defer d.mu.Unlock()
+	changed := false
+	for k := range d.state.Sessions {
+		if _, rest, ok := strings.Cut(k, "|"); ok && !live[rest] {
+			delete(d.state.Sessions, k)
+			changed = true
+		}
+	}
+	for chat, key := range d.state.Targets {
+		if !live[key] {
+			delete(d.state.Targets, chat)
+			changed = true
+		}
+	}
+	if changed {
+		d.state.save(d.kind)
+	}
 }
 
 // cc2 gw serve <kind> — 守护进程本体 (由 gwEnsureDaemon 拉起, 一般不手工跑)
@@ -1153,6 +1175,7 @@ func gwServe(kind string) {
 					keys[a.key()] = true
 				}
 				pruneGatewayPlugins(keys)
+				d.pruneState(keys)
 				if gwDaemonShouldExit(kind) {
 					gwLog(L("no live cc2 session left — %s gateway daemon exiting",
 						"没有活着的 cc2 会话了 —— %s 网关守护进程退出"), p.Name())
@@ -1207,14 +1230,12 @@ func cmdGw(args []string) {
 		gwAllow(rest, false)
 	case "pair":
 		gwPair(rest)
-	case "prefix":
-		gwPrefix(rest)
-	case "verbosity", "verbose":
-		gwVerbosity(rest)
-	case "mode":
-		gwMode(rest)
-	case "proxy":
-		gwProxy(rest)
+	case "prefix", "verbosity", "verbose", "proxy", "mode":
+		name := sub
+		if name == "verbose" {
+			name = "verbosity"
+		}
+		gwSet(name, rest)
 	case "session", "sessions":
 		gwSessions(rest)
 	case "stream":
@@ -1348,10 +1369,7 @@ func gwLogin(args []string) {
 
 func gwLogout(args []string) {
 	kind, _, _ := gwMustKind(args, L("usage: cc2 gw logout <tg|ws|feishu>", "用法: cc2 gw logout <tg|ws|feishu>"))
-	if gwRunning(kind) {
-		syscall.Kill(gwPid(kind), syscall.SIGTERM)
-		os.Remove(gwPidPath(kind))
-	}
+	killPidFile(gwPidPath(kind))
 	for _, p := range []string{gwCredPath(kind), gwStatePath(kind), gwAttachPath(kind)} {
 		os.Remove(p)
 	}
@@ -1395,38 +1413,97 @@ func gwAllow(args []string, add bool) {
 	}
 }
 
-func gwPrefix(args []string) {
-	kind, _, pos := gwMustKind(args,
-		L("usage: cc2 gw prefix <tg|ws|feishu> [text|off]", "用法: cc2 gw prefix <tg|ws|feishu> [文本|off]"))
+// 每个网关有一批"看一眼 / 改一下"的设置项。它们的流程完全一样:
+// 解析网关 -> 读凭证 -> 没给值就打印当前值 -> 归一化校验 -> 写回 -> 提示何时生效。
+// 写成表, 加一项就是加一行数据, 而不是再抄一遍这套流程。
+type gwSetting struct {
+	usage  string
+	get    func(*gwCreds) string
+	norm   func(string) string // nil 表示自由文本
+	set    func(*gwCreds, string)
+	hint   func(string) string // nil 表示不打提示
+	reload string              // 改完要重启什么才生效: "daemon" / "session" / ""
+}
+
+var gwSettings = map[string]gwSetting{
+	"prefix": {
+		usage: L("usage: cc2 gw prefix <tg|ws|feishu> [text|off]", "用法: cc2 gw prefix <tg|ws|feishu> [文本|off]"),
+		get: func(c *gwCreds) string {
+			if c.Prefix == "" {
+				return L("(none — every message goes to Claude)", "(无 —— 所有消息都发给 Claude)")
+			}
+			return fmt.Sprintf("%q", c.Prefix)
+		},
+		norm: func(v string) string {
+			if v == "off" || v == "none" || v == "-" {
+				return ""
+			}
+			return v
+		},
+		set:    func(c *gwCreds, v string) { c.Prefix = v },
+		reload: "daemon",
+	},
+	"verbosity": {
+		usage:  L("usage: cc2 gw verbosity <tg|ws|feishu> [quiet|steps|full]", "用法: cc2 gw verbosity <tg|ws|feishu> [quiet|steps|full]"),
+		get:    func(c *gwCreds) string { return c.verbosity() },
+		norm:   normVerbosity,
+		set:    func(c *gwCreds, v string) { c.Verbosity = v },
+		hint:   verbosityHint,
+		reload: "daemon",
+	},
+	"proxy": {
+		usage:  L("usage: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]", "用法: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]"),
+		get:    func(c *gwCreds) string { return proxyLabel(c.Proxy) },
+		norm:   normProxy,
+		set:    func(c *gwCreds, v string) { c.Proxy = v },
+		reload: "daemon",
+	},
+	"mode": {
+		usage:  L("usage: cc2 gw mode <tg|ws|feishu> [monitor|channel]", "用法: cc2 gw mode <tg|ws|feishu> [monitor|channel]"),
+		get:    func(c *gwCreds) string { return c.mode() },
+		norm:   normMode,
+		set:    func(c *gwCreds, v string) { c.Mode = v },
+		hint:   modeHint,
+		reload: "session", // 模式是启动参数决定的, 重启守护进程没用
+	},
+}
+
+func gwSet(name string, args []string) {
+	sp := gwSettings[name]
+	kind, _, pos := gwMustKind(args, sp.usage)
 	c, err := loadCreds(kind)
 	if err != nil {
 		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
 	}
 	if len(pos) == 0 {
-		if c.Prefix == "" {
-			fmt.Println(L("prefix: (none — every message goes to Claude)", "触发前缀: (无 —— 所有消息都发给 Claude)"))
-		} else {
-			fmt.Printf(L("prefix: %q\n", "触发前缀: %q\n"), c.Prefix)
+		fmt.Printf("%s: %s\n", name, sp.get(c))
+		if sp.hint != nil {
+			fmt.Println(sp.hint(sp.get(c)))
 		}
 		return
 	}
-	v := strings.Join(pos, " ")
-	if v == "off" || v == "none" || v == "-" {
-		v = ""
+	v := strings.TrimSpace(strings.Join(pos, " "))
+	if sp.norm != nil {
+		if v = sp.norm(v); v == "" && sp.get(c) != "" && name != "prefix" {
+			die(L("unknown value for %s: %q", "%s 的取值无效: %q"), name, strings.Join(pos, " "))
+		}
 	}
-	c.Prefix = v
+	sp.set(c, v)
 	if err := saveCreds(c); err != nil {
 		die("%v", err)
 	}
-	if v == "" {
-		fmt.Println(L("prefix cleared — every message goes to Claude.", "已清除触发前缀 —— 所有消息都发给 Claude。"))
-	} else {
-		fmt.Printf(L("prefix set to %q — only messages starting with it go to Claude.\n",
-			"触发前缀设为 %q —— 只有以它开头的消息才发给 Claude。\n"), v)
+	fmt.Printf("%s -> %s\n", name, sp.get(c))
+	if sp.hint != nil {
+		fmt.Println(sp.hint(sp.get(c)))
 	}
-	if gwRunning(kind) {
-		fmt.Printf(L("  (restart the daemon to apply: cc2 gw stop %s)\n",
-			"  (重启守护进程后生效: cc2 gw stop %s)\n"), kind)
+	switch sp.reload {
+	case "daemon":
+		if gwRunning(kind) {
+			fmt.Printf(L("  (restart the daemon to apply: cc2 gw stop %s)\n",
+				"  (重启守护进程后生效: cc2 gw stop %s)\n"), kind)
+		}
+	case "session":
+		fmt.Println(L("  (applies to sessions started from now on)", "  (对之后新启动的会话生效)"))
 	}
 }
 
@@ -1441,96 +1518,6 @@ func verbosityHint(v string) string {
 	return L("  tool calls and Claude's running commentary are relayed; thinking is not.",
 		"  转发工具调用与中途叙述, 不转发思考过程。")
 }
-
-func gwVerbosity(args []string) {
-	kind, _, pos := gwMustKind(args,
-		L("usage: cc2 gw verbosity <tg|ws|feishu> [quiet|steps|full]",
-			"用法: cc2 gw verbosity <tg|ws|feishu> [quiet|steps|full]"))
-	c, err := loadCreds(kind)
-	if err != nil {
-		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
-	}
-	if len(pos) == 0 {
-		fmt.Printf(L("verbosity: %s\n", "详细程度: %s\n"), c.verbosity())
-		fmt.Println(verbosityHint(c.verbosity()))
-		return
-	}
-	v := normVerbosity(pos[0])
-	if v == "" {
-		die(L("unknown level %q (use: quiet / steps / full)", "未知级别 %q (可用: quiet / steps / full)"), pos[0])
-	}
-	c.Verbosity = v
-	if err := saveCreds(c); err != nil {
-		die("%v", err)
-	}
-	fmt.Printf(L("verbosity -> %s\n", "详细程度 -> %s\n"), v)
-	fmt.Println(verbosityHint(v))
-	if gwRunning(kind) {
-		fmt.Printf(L("  (restart the daemon to apply: cc2 gw stop %s)\n",
-			"  (重启守护进程后生效: cc2 gw stop %s)\n"), kind)
-	}
-}
-
-func proxyLabel(v string) string {
-	switch normProxy(v) {
-	case "":
-		return L("(follows https_proxy / ALL_PROXY from the environment)",
-			"(跟随环境变量 https_proxy / ALL_PROXY)")
-	case "direct":
-		return L("direct (environment proxy bypassed)", "直连 (绕开环境变量里的代理)")
-	}
-	return normProxy(v)
-}
-
-func gwProxy(args []string) {
-	kind, _, pos := gwMustKind(args,
-		L("usage: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]",
-			"用法: cc2 gw proxy <tg|ws|feishu> [direct|env|<url>]"))
-	c, err := loadCreds(kind)
-	if err != nil {
-		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
-	}
-	if len(pos) == 0 {
-		fmt.Printf(L("proxy: %s\n", "代理: %s\n"), proxyLabel(c.Proxy))
-		if kind == gwFeishu {
-			fmt.Println(L("  note: this only affects REST calls; the long connection follows the environment.",
-				"  注意: 这只影响 REST 调用; 长连接由官方 SDK 建立, 仍读环境变量。"))
-		}
-		return
-	}
-	c.Proxy = normProxy(pos[0])
-	if err := saveCreds(c); err != nil {
-		die("%v", err)
-	}
-	fmt.Printf(L("proxy -> %s\n", "代理 -> %s\n"), proxyLabel(c.Proxy))
-	if gwRunning(kind) {
-		fmt.Printf(L("  (restart the daemon to apply: cc2 gw stop %s)\n",
-			"  (重启守护进程后生效: cc2 gw stop %s)\n"), kind)
-	}
-}
-
-// cc2 gw session <网关>: 列出各聊天对应的 claude 会话, 以及怎么在终端里接着聊
-func gwSessions(args []string) {
-	kind, _, _ := gwMustKind(args, L("usage: cc2 gw session <tg|ws|feishu>", "用法: cc2 gw session <tg|ws|feishu>"))
-	st := loadGwState(kind)
-	if len(st.Sessions) == 0 {
-		fmt.Println(L("(no chat conversations yet)", "(还没有聊天对话)"))
-		return
-	}
-	fmt.Println(L("Chat conversations on this gateway:", "该网关上的聊天对话:"))
-	for key, sid := range st.Sessions {
-		chat, rest, _ := strings.Cut(key, "|")
-		acct, cwd, _ := strings.Cut(rest, "|")
-		if acct == "default" {
-			acct = ""
-		}
-		fmt.Printf("  chat %s  ->  %s\n", chat, sid)
-		fmt.Printf("      cd %s && cc2 %s --resume %s\n", cwd, acct, sid)
-	}
-	fmt.Println(L("  (chat and terminal are separate conversations; this is how you pick one up in the other)",
-		"  (聊天与终端是两段独立对话; 这是把聊天那段接回终端的办法)"))
-}
-
 func modeHint(m string) string {
 	if m == gwModeChannel {
 		return L("  native channels: messages arrive as <channel> user messages, exactly like the official plugin.\n"+
@@ -1543,48 +1530,33 @@ func modeHint(m string) string {
 	return L("  monitor: messages arrive as \"Monitor event\" notifications. Documented, no gate, stable.",
 		"  monitor: 消息以 \"Monitor event\" 通知形式进入会话。文档化通道, 无门槛, 稳。")
 }
-
-func gwMode(args []string) {
-	kind, _, pos := gwMustKind(args,
-		L("usage: cc2 gw mode <tg|ws|feishu> [monitor|channel]",
-			"用法: cc2 gw mode <tg|ws|feishu> [monitor|channel]"))
-	c, err := loadCreds(kind)
-	if err != nil {
-		die(L("gateway %s is not logged in", "网关 %s 未登录"), kind)
+func proxyLabel(v string) string {
+	switch normProxy(v) {
+	case "":
+		return L("(follows https_proxy / ALL_PROXY from the environment)",
+			"(跟随环境变量 https_proxy / ALL_PROXY)")
+	case "direct":
+		return L("direct (environment proxy bypassed)", "直连 (绕开环境变量里的代理)")
 	}
-	if len(pos) == 0 {
-		fmt.Printf(L("mode: %s\n", "模式: %s\n"), c.mode())
-		fmt.Println(modeHint(c.mode()))
-		return
-	}
-	m := normMode(pos[0])
-	if m == "" {
-		die(L("unknown mode %q (use: monitor / channel)", "未知模式 %q (可用: monitor / channel)"), pos[0])
-	}
-	c.Mode = m
-	if err := saveCreds(c); err != nil {
-		die("%v", err)
-	}
-	fmt.Printf(L("mode -> %s\n", "模式 -> %s\n"), m)
-	fmt.Println(modeHint(m))
+	return normProxy(v)
 }
 
-// resolveAccount 把 --account 解析成 (展示名, configDir, flagDir)。
+// resolveAccount 把 --account 解析成 (展示名, configDir); 开关目录由 flagDirOf 派生。
 // 省略时优先用当前默认槽位对应的账号, 再退到垫底账号。
-func resolveAccount(name string) (string, string, string) {
+func resolveAccount(name string) (string, string) {
 	if name == "" {
 		if a := readActive(); a != "" && isDir(accountDir(a)) {
 			name = a
 		}
 	}
 	if name == "" || name == "default" {
-		return "default", "", cmaHome()
+		return "default", ""
 	}
 	dir := accountDir(name)
 	if !isDir(dir) {
 		die(L("account '%s' does not exist", "账号 '%s' 不存在"), name)
 	}
-	return name, dir, dir
+	return name, dir
 }
 
 // cc2 gw up <网关> [--account <账号>] [--dir <目录>]
@@ -1595,10 +1567,10 @@ func gwUp(args []string) {
 	kind, opt, _ := gwMustKind(args,
 		L("usage: cc2 gw up <tg|ws|feishu> [--account <name>] [--dir <path>]",
 			"用法: cc2 gw up <tg|ws|feishu> [--account <账号>] [--dir <目录>]"))
-	if err := gwPreflight([]string{kind}); err != nil {
+	if _, err := gwPreflight([]string{kind}); err != nil {
 		die("%v", err)
 	}
-	account, configDir, flagDir := resolveAccount(opt["account"])
+	account, configDir := resolveAccount(opt["account"])
 	dir := opt["dir"]
 	if dir == "" {
 		dir, _ = os.Getwd()
@@ -1611,7 +1583,6 @@ func gwUp(args []string) {
 	at := gwAttach{
 		Account:   account,
 		ConfigDir: configDir,
-		FlagDir:   flagDir,
 		Cwd:       abs,
 		Started:   time.Now().Format(time.RFC3339),
 		Detached:  true,
@@ -1636,7 +1607,7 @@ func gwDown(args []string) {
 			"用法: cc2 gw down <tg|ws|feishu> [--account <账号>] [--dir <目录>]"))
 	key := ""
 	if opt["account"] != "" || opt["dir"] != "" {
-		account, _, _ := resolveAccount(opt["account"])
+		account, _ := resolveAccount(opt["account"])
 		dir := opt["dir"]
 		if dir == "" {
 			dir, _ = os.Getwd()
@@ -1656,6 +1627,28 @@ func gwDown(args []string) {
 	if len(liveAttach(kind)) == 0 {
 		fmt.Println(L("  the daemon will shut itself down shortly.", "  守护进程稍后会自行退出。"))
 	}
+}
+
+// cc2 gw session <网关>: 列出各聊天对应的 claude 会话, 以及怎么在终端里接着聊
+func gwSessions(args []string) {
+	kind, _, _ := gwMustKind(args, L("usage: cc2 gw session <tg|ws|feishu>", "用法: cc2 gw session <tg|ws|feishu>"))
+	st := loadGwState(kind)
+	if len(st.Sessions) == 0 {
+		fmt.Println(L("(no chat conversations yet)", "(还没有聊天对话)"))
+		return
+	}
+	fmt.Println(L("Chat conversations on this gateway:", "该网关上的聊天对话:"))
+	for key, sid := range st.Sessions {
+		chat, rest, _ := strings.Cut(key, "|")
+		acct, cwd, _ := strings.Cut(rest, "|")
+		if acct == "default" {
+			acct = ""
+		}
+		fmt.Printf("  chat %s  ->  %s\n", chat, sid)
+		fmt.Printf("      cd %s && cc2 %s --resume %s\n", cwd, acct, sid)
+	}
+	fmt.Println(L("  (chat and terminal are separate conversations; this is how you pick one up in the other)",
+		"  (聊天与终端是两段独立对话; 这是把聊天那段接回终端的办法)"))
 }
 
 func gwPair(args []string) {
@@ -1719,11 +1712,13 @@ func gwLs() {
 	verified := map[string]vres{}
 	var vmu sync.Mutex
 	var vwg sync.WaitGroup
+	all := map[string]*gwCreds{}
 	for _, k := range gwKinds {
 		c, err := loadCreds(k)
 		if err != nil {
 			continue
 		}
+		all[k] = c
 		vwg.Add(1)
 		go func(k string, c *gwCreds) {
 			defer vwg.Done()
@@ -1742,7 +1737,7 @@ func gwLs() {
 	for _, k := range gwKinds {
 		p := gwProviderOf(k)
 		login := L("· not logged in", "· 未登录")
-		if c, err := loadCreds(k); err == nil {
+		if c := all[k]; c != nil {
 			v := verified[k]
 			switch {
 			case v.err != "":
@@ -1757,7 +1752,7 @@ func gwLs() {
 		if gwRunning(k) {
 			dm = fmt.Sprintf("pid %d", gwPid(k))
 		}
-		if c, err := loadCreds(k); err == nil && normProxy(c.Proxy) != "" {
+		if c := all[k]; c != nil && normProxy(c.Proxy) != "" {
 			dm += " " + normProxy(c.Proxy)
 		}
 		var sess []string
@@ -1787,17 +1782,14 @@ func gwStop(args []string) {
 		kinds = []string{kind}
 	}
 	for _, k := range kinds {
-		pid := gwPid(k)
-		if !processAlive(pid) {
-			os.Remove(gwPidPath(k))
+		pid, killed := killPidFile(gwPidPath(k))
+		if !killed {
 			if kind != "" {
 				fmt.Printf(L("%s gateway daemon is not running.\n", "%s 网关守护进程未运行。\n"),
 					gwProviderOf(k).Name())
 			}
 			continue
 		}
-		syscall.Kill(pid, syscall.SIGTERM)
-		os.Remove(gwPidPath(k))
 		fmt.Printf(L("stopped %s gateway daemon (pid %d).\n", "已停止 %s 网关守护进程 (pid %d)。\n"),
 			gwProviderOf(k).Name(), pid)
 	}

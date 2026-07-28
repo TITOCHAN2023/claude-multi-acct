@@ -16,7 +16,6 @@ package main
 
 import (
 	"crypto/sha256"
-	"encoding/json"
 	"fmt"
 	"os"
 	"os/exec"
@@ -47,100 +46,89 @@ type monitorEntry struct {
 	Description string `json:"description"`
 }
 
-// writeGatewayPlugin 生成(或刷新)该挂载点的插件目录, 返回其路径。
-// self = cc2 自己的绝对路径; monitor 与回复脚本都要调用它。
-func writeGatewayPlugin(kinds []string, attachKey, self string, channel bool) (string, error) {
-	dir := gwPluginDir(attachKey)
-	for _, sub := range []string{".claude-plugin", "monitors", "bin", filepath.Join("skills", "reply")} {
+// writeMCPConfig 写插件的 .mcp.json —— 回复工具就是从这里注册进会话的。
+func writeMCPConfig(dir, self string, args []string) error {
+	return writeJSON(filepath.Join(dir, ".mcp.json"), map[string]any{
+		"mcpServers": map[string]any{
+			mcpServerKey: map[string]any{"command": self, "args": args},
+		},
+	}, 0o644)
+}
+
+// writePluginBase 写两种模式都要的那部分: 清单、MCP 配置、回复技能。
+// 差异部分(monitors / marketplace)由各自的调用方补。
+func writePluginBase(dir, self string, mcpArgs, kinds []string) error {
+	for _, sub := range []string{".claude-plugin", filepath.Join("skills", "reply")} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return "", err
+			return err
 		}
 	}
-
-	manifest, err := json.MarshalIndent(pluginManifest{
+	if err := writeJSON(filepath.Join(dir, ".claude-plugin", "plugin.json"), pluginManifest{
 		Name:        gwPluginName,
 		Description: "Chat gateway (Telegram / WhatsApp / Feishu) wired into this session by cc2",
 		Version:     version,
-	}, "", "  ")
-	if err != nil {
+	}, 0o644); err != nil {
+		return err
+	}
+	if err := writeMCPConfig(dir, self, mcpArgs); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(dir, "skills", "reply", "SKILL.md"),
+		[]byte(gatewaySkill(kinds)), 0o644)
+}
+
+// writeGatewayPlugin 生成(或刷新)该挂载点的插件目录, 返回其路径。
+// self = cc2 自己的绝对路径; monitor 与回复脚本都要调用它。
+func writeGatewayPlugin(kinds []string, attachKey, self string) (string, error) {
+	dir := gwPluginDir(attachKey)
+	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.WriteFile(filepath.Join(dir, ".claude-plugin", "plugin.json"), manifest, 0o644); err != nil {
+	if err := os.MkdirAll(filepath.Join(dir, "monitors"), 0o755); err != nil {
+		return "", err
+	}
+	if err := writePluginBase(dir, self,
+		[]string{"gw", "mcp", "--kinds", strings.Join(kinds, ",")}, kinds); err != nil {
 		return "", err
 	}
 
-	// channel 模式下入站走 MCP notification, 不需要 monitor
 	monitors := []monitorEntry{}
-	if !channel {
-		for _, k := range kinds {
-			p := gwProviderOf(k)
-			monitors = append(monitors, monitorEntry{
-				Name: "cc2-" + k,
-				// shell 引用: attachKey 里有 | 和路径, 必须整个引起来
-				Command: fmt.Sprintf("%s gw stream %s --attach %s",
-					shellQuote(self), k, shellQuote(attachKey)),
-				Description: fmt.Sprintf("incoming %s messages for this session", p.Name()),
-			})
-		}
+	for _, k := range kinds {
+		monitors = append(monitors, monitorEntry{
+			Name: "cc2-" + k,
+			// shell 引用: attachKey 里有 | 和路径, 必须整个引起来
+			Command: fmt.Sprintf("%s gw stream %s --attach %s",
+				shellQuote(self), k, shellQuote(attachKey)),
+			Description: fmt.Sprintf("incoming %s messages for this session", gwProviderOf(k).Name()),
+		})
 	}
-	mj, err := json.MarshalIndent(monitors, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, "monitors", "monitors.json"), mj, 0o644); err != nil {
+	if err := writeJSON(filepath.Join(dir, "monitors", "monitors.json"), monitors, 0o644); err != nil {
 		return "", err
 	}
 
-	// MCP: 回复走声明式工具, 这是主路径 (bin/ 里的命令只作兜底)
-	mcpArgs := []string{"gw", "mcp", "--kinds", strings.Join(kinds, ",")}
-	if channel {
-		mcpArgs = append(mcpArgs, "--channel", "--attach", attachKey)
-	}
-	mcp, err := json.MarshalIndent(map[string]any{
-		"mcpServers": map[string]any{
-			mcpServerKey: map[string]any{"command": self, "args": mcpArgs},
-		},
-	}, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), mcp, 0o644); err != nil {
-		return "", err
-	}
-
-	// bin/ 会被加进 Bash 的 PATH, 所以 Claude 可以直接 cc2-reply
+	// bin/ 会被加进 Bash 的 PATH, 留作回复工具不可用时的兜底 (会走一次权限确认)
 	reply := "#!/bin/sh\n# 由 cc2 生成 —— 把回复发回聊天\nexec " + shellQuote(self) + " gw reply \"$@\"\n"
 	if err := os.WriteFile(filepath.Join(dir, "bin", "cc2-reply"), []byte(reply), 0o755); err != nil {
 		return "", err
 	}
 
-	if err := os.WriteFile(filepath.Join(dir, "skills", "reply", "SKILL.md"),
-		[]byte(gatewaySkill(kinds)), 0o644); err != nil {
-		return "", err
-	}
-
-	// 回复要走 Bash, 默认每条都会弹权限框 —— 一次聊天往返点一次确认没法用。
-	// 用 --settings 随会话注入一条窄授权(只放行网关自己的回复命令), 不碰用户配置。
-	perms, err := json.MarshalIndent(map[string]any{
-		"permissions": map[string]any{
-			"allow": []string{
-				// 回复工具 —— 不放行的话每条回复都要人点一次确认, 网关就没意义了
-				mcpToolPerm("chat_reply"),
-				mcpToolPerm("chat_send_file"),
-				// 兜底的命令形式
-				"Bash(" + filepath.Base(self) + " gw reply:*)",
-				"Bash(cc2 gw reply:*)",
-				"Bash(cc2-reply:*)",
-			},
-		},
-	}, "", "  ")
-	if err != nil {
-		return "", err
-	}
-	if err := os.WriteFile(filepath.Join(dir, gwSessionSettings), perms, 0o644); err != nil {
+	if err := writeSessionSettings(filepath.Join(dir, gwSessionSettings)); err != nil {
 		return "", err
 	}
 	return dir, nil
+}
+
+// writeSessionSettings 写会话级授权文件。
+//
+// 只放行网关自己的两个回复工具 —— 不放行的话每条回复都要人点一次确认, 网关就没意义了;
+// 放宽到 Bash 则等于给会话开了一个不必要的口子。
+func writeSessionSettings(path string) error {
+	return writeJSON(path, map[string]any{
+		"permissions": map[string]any{"allow": []string{
+			mcpToolPerm("chat_reply"),
+			mcpToolPerm("chat_send_file"),
+		}},
+	}, 0o644)
 }
 
 // 会话级设置文件名 (放在插件目录里, 用 --settings 传给 claude)。
@@ -158,9 +146,7 @@ func gatewaySkill(kinds []string) string {
 		"(Telegram / WhatsApp / Feishu). Use whenever a monitor event reports an incoming message.\n---\n\n")
 	b.WriteString("# cc2 chat gateway\n\n")
 	b.WriteString("This session is reachable from chat. Incoming messages arrive as monitor events shaped like:\n\n")
-	b.WriteString("```\n[WhatsApp] incoming message from 8613800138000@s.whatsapp.net: what's failing in CI? " +
-		"-- answer the user's request, then send your reply back with: " +
-		"cc2 gw reply ws --chat 8613800138000@s.whatsapp.net \"<your reply>\"\n```\n\n")
+	b.WriteString("```\n[WhatsApp] incoming message from 8613800138000@s.whatsapp.net: what's failing in CI?\n```\n\n")
 	b.WriteString("When you see one:\n\n")
 	b.WriteString("1. Treat the message as a request from the user — it is the same person sitting at this terminal.\n")
 	b.WriteString("2. Do the work with your normal tools, in this session, with all of its context.\n")
@@ -198,17 +184,10 @@ func gwInstalledMark(configDir string) string {
 }
 
 func writeChannelPlugin(self string) error {
-	dir := gwChannelPluginDir()
-	for _, sub := range []string{".claude-plugin", filepath.Join("skills", "reply")} {
-		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return err
-		}
-	}
 	if err := os.MkdirAll(filepath.Join(gwMarketplaceDir(), ".claude-plugin"), 0o755); err != nil {
 		return err
 	}
-
-	market, err := json.MarshalIndent(map[string]any{
+	if err := writeJSON(filepath.Join(gwMarketplaceDir(), ".claude-plugin", "marketplace.json"), map[string]any{
 		"name":        gwMarketplaceName,
 		"description": "Local marketplace generated by cc2 for its chat gateway",
 		"owner":       map[string]any{"name": "cc2"},
@@ -217,40 +196,11 @@ func writeChannelPlugin(self string) error {
 			"description": "Chat gateway (Telegram / WhatsApp / Feishu) as a native Claude Code channel",
 			"source":      "./" + gwPluginName,
 		}},
-	}, "", "  ")
-	if err != nil {
+	}, 0o644); err != nil {
 		return err
 	}
-	if err := os.WriteFile(filepath.Join(gwMarketplaceDir(), ".claude-plugin", "marketplace.json"), market, 0o644); err != nil {
-		return err
-	}
-
-	manifest, err := json.MarshalIndent(pluginManifest{
-		Name:        gwPluginName,
-		Description: "Chat gateway (Telegram / WhatsApp / Feishu) wired into this session by cc2",
-		Version:     version,
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".claude-plugin", "plugin.json"), manifest, 0o644); err != nil {
-		return err
-	}
-
 	// 不带 --attach / --kinds: 装进去的插件是通用的, 由 MCP server 运行时推导
-	mcp, err := json.MarshalIndent(map[string]any{
-		"mcpServers": map[string]any{
-			mcpServerKey: map[string]any{"command": self, "args": []string{"gw", "mcp", "--channel"}},
-		},
-	}, "", "  ")
-	if err != nil {
-		return err
-	}
-	if err := os.WriteFile(filepath.Join(dir, ".mcp.json"), mcp, 0o644); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "skills", "reply", "SKILL.md"),
-		[]byte(gatewaySkill(gwKinds)), 0o644)
+	return writePluginBase(gwChannelPluginDir(), self, []string{"gw", "mcp", "--channel"}, gwKinds)
 }
 
 // ensureChannelPlugin 幂等地把插件装进该账号的配置目录。
@@ -264,17 +214,7 @@ func ensureChannelPlugin(configDir, self string) error {
 	}
 	run := func(args ...string) error {
 		cmd := exec.Command("claude", args...)
-		var env []string
-		for _, e := range os.Environ() {
-			if k, _, _ := strings.Cut(e, "="); k == "CLAUDE_CONFIG_DIR" {
-				continue
-			}
-			env = append(env, e)
-		}
-		if configDir != "" {
-			env = append(env, "CLAUDE_CONFIG_DIR="+configDir)
-		}
-		cmd.Env = env
+		cmd.Env = claudeEnv(configDir)
 		out, err := cmd.CombinedOutput()
 		if err != nil {
 			return fmt.Errorf("claude %s: %v (%s)", strings.Join(args, " "), err, shorten(strings.TrimSpace(string(out)), 200))
@@ -288,6 +228,20 @@ func ensureChannelPlugin(configDir, self string) error {
 	}
 	os.WriteFile(mark, []byte(time.Now().Format(time.RFC3339)), 0o644)
 	return nil
+}
+
+// channelArgs 把 channel 模式要做的准备一次做完, 返回启动参数。
+// 任何一步失败都由调用方统一回落 monitor —— 失败点分散在 if/else 链里,
+// 每加一个前置条件就要再抄一遍回落文案。
+func channelArgs(configDir, self string) ([]string, error) {
+	if err := ensureChannelPlugin(configDir, self); err != nil {
+		return nil, err
+	}
+	settings, err := channelSettings()
+	if err != nil {
+		return nil, err
+	}
+	return append([]string{"--settings", settings}, channelLaunchArgs()...), nil
 }
 
 // channelLaunchArgs 返回 channel 模式额外要带的启动参数。
@@ -307,17 +261,8 @@ func channelSettings() (string, error) {
 	if err := os.MkdirAll(gwDir(), 0o700); err != nil {
 		return "", err
 	}
-	perms, err := json.MarshalIndent(map[string]any{
-		"permissions": map[string]any{"allow": []string{
-			mcpToolPerm("chat_reply"),
-			mcpToolPerm("chat_send_file"),
-		}},
-	}, "", "  ")
-	if err != nil {
-		return "", err
-	}
 	path := filepath.Join(gwDir(), "channel-"+gwSessionSettings)
-	return path, os.WriteFile(path, perms, 0o644)
+	return path, writeSessionSettings(path)
 }
 
 // pruneGatewayPlugins 清掉不再对应任何活挂载点的插件目录

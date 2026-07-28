@@ -10,7 +10,10 @@
 package main
 
 import (
+	"bytes"
 	"fmt"
+	"mime/multipart"
+	"net/http"
 	"os"
 	"path/filepath"
 	"regexp"
@@ -129,9 +132,8 @@ func buildPrompt(text string, paths []string) string {
 		return text
 	}
 	var b strings.Builder
-	for _, p := range paths {
-		fmt.Fprintf(&b, "[attachment: %s]\n", p)
-	}
+	b.WriteString(strings.TrimPrefix(renderAttachments(paths), "\n"))
+	b.WriteString("\n")
 	if strings.TrimSpace(text) == "" {
 		// 只发了张图没配文字 —— 给个合理的默认意图, 否则 claude 无从下手
 		b.WriteString(L("(the user sent this with no caption — look at it and say what you see)",
@@ -186,9 +188,15 @@ func outboundFiles(reply, cwd string) []string {
 	return out
 }
 
-// 支持回传文件的 provider 实现这个接口 (三家都实现了; 留成可选是为了以后加新网关时不被卡住)
-type gwFileSender interface {
-	SendFile(c *gwCreds, chatID, path, caption string) error
+// renderAttachments 把附件路径列成给 Claude 看的行。
+// 三处入口(headless 提示词 / monitor 事件行 / channel 消息)必须长得一样,
+// 否则同一张图在不同模式下要靠不同的写法认。
+func renderAttachments(paths []string) string {
+	var b strings.Builder
+	for _, p := range paths {
+		fmt.Fprintf(&b, "\n[attachment: %s]", p)
+	}
+	return b.String()
 }
 
 // mimeOfPath 按后缀给个 mime; 只覆盖会回传的那几类。
@@ -208,4 +216,32 @@ func mimeOfPath(path string) string {
 		return "application/pdf"
 	}
 	return "application/octet-stream"
+}
+
+// multipartReq 造一个 multipart/form-data 请求。
+// Telegram 发文件、飞书传图/传文件都要这套 buffer→writer→CreateFormFile 的样板。
+func multipartReq(method, url string, fields map[string]string, fileField, fileName string, data []byte) (*http.Request, error) {
+	var body bytes.Buffer
+	w := multipart.NewWriter(&body)
+	for k, v := range fields {
+		if err := w.WriteField(k, v); err != nil {
+			return nil, err
+		}
+	}
+	part, err := w.CreateFormFile(fileField, fileName)
+	if err != nil {
+		return nil, err
+	}
+	if _, err := part.Write(data); err != nil {
+		return nil, err
+	}
+	if err := w.Close(); err != nil {
+		return nil, err
+	}
+	req, err := http.NewRequest(method, url, &body)
+	if err != nil {
+		return nil, err
+	}
+	req.Header.Set("Content-Type", w.FormDataContentType())
+	return req, nil
 }

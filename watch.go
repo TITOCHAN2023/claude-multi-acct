@@ -14,8 +14,9 @@ import (
 
 func watchPidFile() string { return filepath.Join(cmaHome(), ".watch.pid") }
 
-func readWatchPid() int {
-	b, err := os.ReadFile(watchPidFile())
+// readPidFile 读一个 pid 文件; 读不到或不是数字都返回 0。
+func readPidFile(p string) int {
+	b, err := os.ReadFile(p)
 	if err != nil {
 		return 0
 	}
@@ -23,18 +24,30 @@ func readWatchPid() int {
 	return pid
 }
 
+// killPidFile 停掉 pid 文件里记的进程并清掉该文件。
+// 返回被停掉的 pid; 进程本就不在时返回 (pid, false) 并仍然清理陈旧文件。
+func killPidFile(p string) (int, bool) {
+	pid := readPidFile(p)
+	if !processAlive(pid) {
+		os.Remove(p)
+		return pid, false
+	}
+	syscall.Kill(pid, syscall.SIGTERM)
+	os.Remove(p)
+	return pid, true
+}
+
+func readWatchPid() int { return readPidFile(watchPidFile()) }
+
 // 进程是否存活 (signal 0 探测)
 func processAlive(pid int) bool { return pid > 0 && syscall.Kill(pid, 0) == nil }
 
 func watchStop() {
-	pid := readWatchPid()
-	if !processAlive(pid) {
-		os.Remove(watchPidFile())
+	pid, killed := killPidFile(watchPidFile())
+	if !killed {
 		fmt.Println(L("no running cc2 watch found.", "没有正在运行的 cc2 watch。"))
 		return
 	}
-	syscall.Kill(pid, syscall.SIGTERM)
-	os.Remove(watchPidFile())
 	fmt.Printf(L("stopped cc2 watch (pid %d).\n", "已停止 cc2 watch (pid %d)。\n"), pid)
 }
 

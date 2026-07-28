@@ -10,8 +10,6 @@ package main
 import (
 	"bufio"
 	"encoding/json"
-	"os"
-	"strconv"
 	"strings"
 	"sync"
 	"time"
@@ -38,14 +36,7 @@ func normVerbosity(s string) string {
 }
 
 // 进度攒批的间隔; 太密会被平台限流
-func gwStepInterval() time.Duration {
-	if v := os.Getenv("CMA_GW_STEP_INTERVAL"); v != "" {
-		if n, err := strconv.Atoi(strings.TrimSuffix(v, "s")); err == nil && n > 0 {
-			return time.Duration(n) * time.Second
-		}
-	}
-	return 4 * time.Second
-}
+func gwStepInterval() time.Duration { return envSeconds("CMA_GW_STEP_INTERVAL", 4*time.Second) }
 
 // ---------- 进度攒批 ----------
 

@@ -22,7 +22,6 @@ import (
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
 	"net/http"
 	"net/url"
 	"os"
@@ -39,7 +38,6 @@ import (
 
 type fsProvider struct{}
 
-func (fsProvider) Kind() string { return gwFeishu }
 func (fsProvider) Name() string { return "Feishu" }
 func (fsProvider) MaxLen() int  { return 3000 }
 
@@ -52,6 +50,20 @@ var fsClient = &http.Client{Timeout: 15 * time.Second}
 // 注意: 长连接由官方 SDK 建立, 它只认环境变量, 所以 --proxy 只影响这里的 REST 调用。
 func fsApply(c *gwCreds) {
 	fsClient = gwHTTPClient(c, 15*time.Second)
+}
+
+// 飞书所有接口都是这个信封。以前每处各声明一次匿名 struct 再各写一遍
+// fmt.Errorf("feishu: ...") —— 改一处格式要改七处。
+type fsResp struct {
+	Code int    `json:"code"`
+	Msg  string `json:"msg"`
+}
+
+func (r fsResp) err() error {
+	if r.Code != 0 {
+		return fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	}
+	return nil
 }
 
 // ---------- tenant_access_token (带过期缓存) ----------
@@ -73,16 +85,15 @@ func fsToken(c *gwCreds) (string, error) {
 		"app_secret": c.field("app_secret"),
 	})
 	var r struct {
-		Code   int    `json:"code"`
-		Msg    string `json:"msg"`
+		fsResp
 		Token  string `json:"tenant_access_token"`
 		Expire int    `json:"expire"`
 	}
 	if err := fsPost(fsBase+"/auth/v3/tenant_access_token/internal", "", body, &r); err != nil {
 		return "", err
 	}
-	if r.Code != 0 {
-		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	if err := r.err(); err != nil {
+		return "", err
 	}
 	fsTok = r.Token
 	// 提前 60s 过期, 免得卡在边界上
@@ -162,9 +173,8 @@ func (fsProvider) Verify(c *gwCreds) (string, error) {
 		return "", fmt.Errorf("%v%s", err, proxyHint(c))
 	}
 	var r struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Bot  struct {
+		fsResp
+		Bot struct {
 			AppName string `json:"app_name"`
 			OpenID  string `json:"open_id"`
 		} `json:"bot"`
@@ -172,8 +182,8 @@ func (fsProvider) Verify(c *gwCreds) (string, error) {
 	if err := fsGet(fsBase+"/bot/v3/info", tok, &r); err != nil {
 		return "", err
 	}
-	if r.Code != 0 {
-		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
+	if err := r.err(); err != nil {
+		return "", err
 	}
 	if r.Bot.AppName != "" {
 		return r.Bot.AppName, nil
@@ -192,17 +202,11 @@ func (fsProvider) Send(c *gwCreds, chatID, text string) error {
 		"msg_type":   "text",
 		"content":    string(content),
 	})
-	var r struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
+	var r fsResp
 	if err := fsPost(fsBase+"/im/v1/messages?receive_id_type=chat_id", tok, body, &r); err != nil {
 		return err
 	}
-	if r.Code != 0 {
-		return fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
-	}
-	return nil
+	return r.err()
 }
 
 // fsResource 下载消息里的图片/文件。
@@ -230,10 +234,7 @@ func fsResource(c *gwCreds, messageID, fileKey, kind string) ([]byte, error) {
 	}
 	// 出错时飞书返回的是 JSON 而不是二进制
 	if strings.HasPrefix(resp.Header.Get("Content-Type"), "application/json") {
-		var r struct {
-			Code int    `json:"code"`
-			Msg  string `json:"msg"`
-		}
+		var r fsResp
 		json.Unmarshal(data, &r)
 		return nil, fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
 	}
@@ -295,85 +296,29 @@ func fsToMsg(c *gwCreds, e *larkim.P2MessageReceiveV1) (gwMsg, bool) {
 	return out, true
 }
 
-// fsUploadImage 上传图片拿 image_key。
-func fsUploadImage(c *gwCreds, data []byte, name string) (string, error) {
+// fsUpload 上传素材, 返回飞书给的 key。图片与文件除了端点/表单字段/返回键
+// 之外流程完全一样, 所以只写一遍。
+func fsUpload(c *gwCreds, endpoint, fileField, name string, data []byte, fields map[string]string, keyField string) (string, error) {
 	tok, err := fsToken(c)
 	if err != nil {
 		return "", err
 	}
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
-	w.WriteField("image_type", "message")
-	part, err := w.CreateFormFile("image", name)
-	if err != nil {
-		return "", err
-	}
-	if _, err := part.Write(data); err != nil {
-		return "", err
-	}
-	w.Close()
-
-	req, err := http.NewRequest("POST", fsBase+"/im/v1/images", &body)
+	req, err := multipartReq("POST", fsBase+endpoint, fields, fileField, name, data)
 	if err != nil {
 		return "", err
 	}
 	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", w.FormDataContentType())
 	var r struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			ImageKey string `json:"image_key"`
-		} `json:"data"`
+		fsResp
+		Data map[string]string `json:"data"`
 	}
 	if err := fsDo(req, &r); err != nil {
 		return "", err
 	}
-	if r.Code != 0 {
-		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
-	}
-	return r.Data.ImageKey, nil
-}
-
-// fsUploadFile 上传普通文件拿 file_key。
-func fsUploadFile(c *gwCreds, data []byte, name string) (string, error) {
-	tok, err := fsToken(c)
-	if err != nil {
+	if err := r.err(); err != nil {
 		return "", err
 	}
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
-	w.WriteField("file_type", "stream")
-	w.WriteField("file_name", name)
-	part, err := w.CreateFormFile("file", name)
-	if err != nil {
-		return "", err
-	}
-	if _, err := part.Write(data); err != nil {
-		return "", err
-	}
-	w.Close()
-
-	req, err := http.NewRequest("POST", fsBase+"/im/v1/files", &body)
-	if err != nil {
-		return "", err
-	}
-	req.Header.Set("Authorization", "Bearer "+tok)
-	req.Header.Set("Content-Type", w.FormDataContentType())
-	var r struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-		Data struct {
-			FileKey string `json:"file_key"`
-		} `json:"data"`
-	}
-	if err := fsDo(req, &r); err != nil {
-		return "", err
-	}
-	if r.Code != 0 {
-		return "", fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
-	}
-	return r.Data.FileKey, nil
+	return r.Data[keyField], nil
 }
 
 // SendFile 回传本地文件; 图片按 image 发, 其余按 file 发。
@@ -386,14 +331,16 @@ func (p fsProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
 	var msgType string
 	var content []byte
 	if strings.HasPrefix(mimeOfPath(path), "image/") {
-		key, err := fsUploadImage(c, data, name)
+		key, err := fsUpload(c, "/im/v1/images", "image", name, data,
+			map[string]string{"image_type": "message"}, "image_key")
 		if err != nil {
 			return err
 		}
 		msgType = "image"
 		content, _ = json.Marshal(map[string]string{"image_key": key})
 	} else {
-		key, err := fsUploadFile(c, data, name)
+		key, err := fsUpload(c, "/im/v1/files", "file", name, data,
+			map[string]string{"file_type": "stream", "file_name": name}, "file_key")
 		if err != nil {
 			return err
 		}
@@ -403,10 +350,7 @@ func (p fsProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
 	body, _ := json.Marshal(map[string]string{
 		"receive_id": chatID, "msg_type": msgType, "content": string(content),
 	})
-	var r struct {
-		Code int    `json:"code"`
-		Msg  string `json:"msg"`
-	}
+	var r fsResp
 	tok, err := fsToken(c)
 	if err != nil {
 		return err
@@ -414,10 +358,7 @@ func (p fsProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
 	if err := fsPost(fsBase+"/im/v1/messages?receive_id_type=chat_id", tok, body, &r); err != nil {
 		return err
 	}
-	if r.Code != 0 {
-		return fmt.Errorf("feishu: %s (code %d)", r.Msg, r.Code)
-	}
-	return nil
+	return r.err()
 }
 
 // 起一条长连接, 每条文本消息交给 onMsg。Start 内部是 select{} 永不返回,

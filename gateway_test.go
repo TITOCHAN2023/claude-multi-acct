@@ -162,17 +162,17 @@ func TestAttachKeyDistinguishesAccountAndDir(t *testing.T) {
 func TestPreflightRejectsUnloggedAndEmptyAllowlist(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 
-	if err := gwPreflight([]string{"tg"}); err == nil {
+	if _, err := gwPreflight([]string{"tg"}); err == nil {
 		t.Error("preflight should fail when the gateway is not logged in")
 	} else if !strings.Contains(err.Error(), "gw login") {
 		t.Errorf("error should tell the user how to log in, got: %v", err)
 	}
 	// 有凭证但白名单为空 -> 仍然拒绝 (没人能用它)
 	saveCreds(&gwCreds{Kind: "ws", Label: "+1"})
-	if err := gwPreflight([]string{"ws"}); err == nil {
+	if _, err := gwPreflight([]string{"ws"}); err == nil {
 		t.Error("preflight should fail on an empty allowlist")
 	}
-	if err := gwPreflight([]string{"nope"}); err == nil {
+	if _, err := gwPreflight([]string{"nope"}); err == nil {
 		t.Error("preflight should fail on an unknown gateway")
 	}
 }
@@ -193,7 +193,7 @@ func stubClaude(t *testing.T, body string) string {
 
 func TestGwAskSuccess(t *testing.T) {
 	dir := stubClaude(t, `printf '{"type":"result","result":"pong","session_id":"sid-42"}'`)
-	reply, sid, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, "", nil)
+	reply, sid, err := gwAsk(gwAttach{Cwd: dir}, "", "ping", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -211,7 +211,7 @@ func TestGwAskSessionFlags(t *testing.T) {
 	argsFile := filepath.Join(dir, "args")
 	t.Setenv("CC2_ARGS_FILE", argsFile)
 
-	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "hi", gwSteps, "", nil); err != nil {
+	if _, _, err := gwAsk(gwAttach{Cwd: dir}, "", "hi", gwSteps, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	first, _ := os.ReadFile(argsFile)
@@ -219,7 +219,7 @@ func TestGwAskSessionFlags(t *testing.T) {
 		t.Errorf("first turn args = %q, want --session-id and no --resume", first)
 	}
 
-	if _, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "s1", "hi again", gwSteps, "", nil); err != nil {
+	if _, _, err := gwAsk(gwAttach{Cwd: dir}, "s1", "hi again", gwSteps, "", nil); err != nil {
 		t.Fatal(err)
 	}
 	second, _ := os.ReadFile(argsFile)
@@ -248,7 +248,7 @@ func TestGwClaudeFlagsHonoursSkipNotRC(t *testing.T) {
 
 func TestGwAskFailureSurfacesStderr(t *testing.T) {
 	dir := stubClaude(t, `echo "boom: not authenticated" >&2; exit 1`)
-	_, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir}, "", "ping", gwSteps, "", nil)
+	_, _, err := gwAsk(gwAttach{Cwd: dir}, "", "ping", gwSteps, "", nil)
 	if err == nil {
 		t.Fatal("expected an error")
 	}
@@ -260,7 +260,7 @@ func TestGwAskFailureSurfacesStderr(t *testing.T) {
 func TestGwAskRunsInAttachDirWithConfigDir(t *testing.T) {
 	stubClaude(t, `printf '{"type":"result","result":"'"$PWD|${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
 	work := t.TempDir()
-	reply, _, err := gwAsk(gwAttach{Cwd: work, FlagDir: work, ConfigDir: "/acct/x"}, "", "p", gwSteps, "", nil)
+	reply, _, err := gwAsk(gwAttach{Cwd: work, ConfigDir: "/acct/x"}, "", "p", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -274,7 +274,7 @@ func TestGwAskRunsInAttachDirWithConfigDir(t *testing.T) {
 func TestGwAskDefaultAccountLeavesConfigDirUnset(t *testing.T) {
 	dir := stubClaude(t, `printf '{"type":"result","result":"'"${CLAUDE_CONFIG_DIR:-none}"'","session_id":"s"}'`)
 	t.Setenv("CLAUDE_CONFIG_DIR", "/should/be/stripped")
-	reply, _, err := gwAsk(gwAttach{Cwd: dir, FlagDir: dir, ConfigDir: ""}, "", "p", gwSteps, "", nil)
+	reply, _, err := gwAsk(gwAttach{Cwd: dir, ConfigDir: ""}, "", "p", gwSteps, "", nil)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -292,7 +292,6 @@ type fakeProvider struct {
 	sent []fakeSend
 }
 
-func (f *fakeProvider) Kind() string { return "tg" }
 func (f *fakeProvider) Name() string { return "Fake" }
 func (f *fakeProvider) MaxLen() int  { return 10 } // 故意很小, 用来验证分片
 func (f *fakeProvider) Login(*gwCreds, map[string]string, *bufio.Reader) error {
@@ -303,6 +302,13 @@ func (f *fakeProvider) Pair(*gwCreds, time.Duration) (string, error) { return ""
 func (f *fakeProvider) Run(context.Context, *gwCreds, func(gwMsg)) error {
 	return nil
 }
+func (f *fakeProvider) SendFile(_ *gwCreds, chat, path, caption string) error {
+	f.mu.Lock()
+	defer f.mu.Unlock()
+	f.sent = append(f.sent, fakeSend{chat, "[file] " + path})
+	return nil
+}
+
 func (f *fakeProvider) Send(_ *gwCreds, chat, text string) error {
 	f.mu.Lock()
 	defer f.mu.Unlock()
@@ -335,7 +341,7 @@ func newTestDaemon(t *testing.T, c *gwCreds) (*gwDaemon, *fakeProvider) {
 func TestHandleRejectsUnauthorizedChat(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"SHOULD NOT RUN","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"trusted"}})
 	d.handle(gwMsg{ChatID: "stranger", Text: "rm -rf /"})
@@ -347,7 +353,7 @@ func TestHandleRejectsUnauthorizedChat(t *testing.T) {
 func TestHandlePrefixGate(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"ran","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}, Prefix: "cc"})
 	d.handle(gwMsg{ChatID: "me", Text: "just a personal note"})
@@ -373,7 +379,7 @@ func TestHandleWithNoLiveSessionTellsUser(t *testing.T) {
 func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"hi there","session_id":"sid-9"}'`)
-	addAttach("tg", gwAttach{Account: "acct", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+	addAttach("tg", gwAttach{Account: "acct", Cwd: dir, Pid: os.Getpid()})
 
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 	d.handle(gwMsg{ChatID: "me", Text: "hello"})
@@ -392,12 +398,12 @@ func TestHandleRoutesToClaudeAndRemembersSession(t *testing.T) {
 
 func TestCommandsTargetsUseAndNew(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
-	dir := stubClaude(t, `printf '{"type":"result","result":"ok","session_id":"sid-1"}'`)
+	stubClaude(t, `printf '{"type":"result","result":"ok","session_id":"sid-1"}'`)
 	one, two := t.TempDir(), t.TempDir()
 	// 两个挂载点都得"活着", 用本进程 pid 不行(会被同 pid 覆盖), 所以直接写文件
 	writeAttach("tg", []gwAttach{
-		{Account: "one", Cwd: one, FlagDir: dir, Pid: os.Getpid()},
-		{Account: "two", Cwd: two, FlagDir: dir, Pid: os.Getppid()},
+		{Account: "one", Cwd: one, Pid: os.Getpid()},
+		{Account: "two", Cwd: two, Pid: os.Getppid()},
 	})
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 
@@ -430,7 +436,7 @@ func TestCommandsTargetsUseAndNew(t *testing.T) {
 func TestUnknownSlashCommandGoesToClaude(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
 	dir := stubClaude(t, `printf '{"type":"result","result":"claude saw it","session_id":"s"}'`)
-	addAttach("tg", gwAttach{Account: "a", Cwd: dir, FlagDir: dir, Pid: os.Getpid()})
+	addAttach("tg", gwAttach{Account: "a", Cwd: dir, Pid: os.Getpid()})
 	d, p := newTestDaemon(t, &gwCreds{Kind: "tg", Allowed: []string{"me"}})
 	d.handle(gwMsg{ChatID: "me", Text: "/compact"})
 	if got := p.text(); !strings.Contains(got, "claude saw it") {
@@ -607,24 +613,24 @@ func TestResolveAccount(t *testing.T) {
 	t.Setenv("CMA_HOME", home)
 
 	// 显式指定不存在的账号要报错, 而不是悄悄用垫底的
-	name, cfg, flag := resolveAccount("default")
-	if name != "default" || cfg != "" || flag != home {
-		t.Errorf("default account = (%q,%q,%q)", name, cfg, flag)
+	name, cfg := resolveAccount("default")
+	if name != "default" || cfg != "" {
+		t.Errorf("default account = (%q,%q)", name, cfg)
 	}
 
 	os.MkdirAll(filepath.Join(home, "work2"), 0o755)
-	name, cfg, flag = resolveAccount("work2")
-	if name != "work2" || cfg != accountDir("work2") || flag != accountDir("work2") {
-		t.Errorf("named account = (%q,%q,%q)", name, cfg, flag)
+	name, cfg = resolveAccount("work2")
+	if name != "work2" || cfg != accountDir("work2") {
+		t.Errorf("named account = (%q,%q)", name, cfg)
 	}
 
 	// 省略时优先跟随当前默认槽位
 	writeActive("work2")
-	if name, _, _ := resolveAccount(""); name != "work2" {
+	if name, _ := resolveAccount(""); name != "work2" {
 		t.Errorf("empty should follow the active account, got %q", name)
 	}
 	writeActive("")
-	if name, _, _ := resolveAccount(""); name != "default" {
+	if name, _ := resolveAccount(""); name != "default" {
 		t.Errorf("no active account should fall back to default, got %q", name)
 	}
 }

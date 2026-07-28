@@ -34,7 +34,6 @@ import (
 
 type waProvider struct{}
 
-func (waProvider) Kind() string { return gwWhatsApp }
 func (waProvider) Name() string { return "WhatsApp" }
 func (waProvider) MaxLen() int  { return 3800 }
 

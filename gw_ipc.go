@@ -63,6 +63,9 @@ type ipcMsg struct {
 	Error  string   `json:"error,omitempty"`
 }
 
+// 一行 IPC 报文的上限 —— 附件走的是路径不是内容, 所以这个量级够用
+const ipcMaxLine = 8 * 1024 * 1024
+
 const (
 	ipcSubscribe = "subscribe"
 	ipcMessage   = "message"
@@ -118,7 +121,7 @@ func (d *gwDaemon) serveIPC() (func(), error) {
 func (d *gwDaemon) handleIPCConn(conn net.Conn) {
 	defer conn.Close()
 	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 64*1024), 4*1024*1024)
+	sc.Buffer(make([]byte, 64*1024), ipcMaxLine)
 	if !sc.Scan() {
 		return
 	}
@@ -130,12 +133,7 @@ func (d *gwDaemon) handleIPCConn(conn net.Conn) {
 
 	switch req.Op {
 	case ipcSendFile:
-		sender, ok := d.prov.(gwFileSender)
-		if !ok {
-			json.NewEncoder(conn).Encode(ipcMsg{Op: ipcError, Error: "this gateway cannot send files"})
-			return
-		}
-		if err := sender.SendFile(d.creds, req.Chat, req.Path, req.Text); err != nil {
+		if err := d.prov.SendFile(d.creds, req.Chat, req.Path, req.Text); err != nil {
 			gwLog(L("sending %s to %s failed: %v", "把 %s 发给 %s 失败: %v"), req.Path, req.Chat, err)
 			json.NewEncoder(conn).Encode(ipcMsg{Op: ipcError, Error: err.Error()})
 			return
@@ -199,12 +197,6 @@ func (d *gwDaemon) consumerFor(attachKey string) *ipcConsumer {
 	return nil
 }
 
-func (d *gwDaemon) hasConsumers() bool {
-	d.consMu.Lock()
-	defer d.consMu.Unlock()
-	return len(d.consumers) > 0
-}
-
 // ---------- 客户端侧 ----------
 
 func ipcDial(kind string) (net.Conn, error) {
@@ -254,6 +246,39 @@ func gwReplyCmd(args []string) {
 	fmt.Println(L("sent.", "已发送。"))
 }
 
+// gwSubscribe 订阅守护进程的入站消息, 每条交给 onMsg。断了就重连, 永不返回。
+//
+// monitor 与 channel 两种模式只是"收到之后怎么办"不同 —— 拨号、订阅、扫描、
+// 重连都是同一件事, 所以只写一遍。
+func gwSubscribe(kind, attach string, onMsg func(ipcMsg)) {
+	for {
+		if err := subscribeOnce(kind, attach, onMsg); err != nil {
+			gwLog(L("subscribe to the %s daemon failed: %v", "订阅 %s 守护进程失败: %v"), kind, err)
+		}
+		time.Sleep(5 * time.Second)
+	}
+}
+
+func subscribeOnce(kind, attach string, onMsg func(ipcMsg)) error {
+	conn, err := ipcDial(kind)
+	if err != nil {
+		return err
+	}
+	defer conn.Close()
+	if err := json.NewEncoder(conn).Encode(ipcMsg{Op: ipcSubscribe, Attach: attach}); err != nil {
+		return err
+	}
+	sc := bufio.NewScanner(conn)
+	sc.Buffer(make([]byte, 64*1024), ipcMaxLine)
+	for sc.Scan() {
+		var m ipcMsg
+		if json.Unmarshal(sc.Bytes(), &m) == nil && m.Op == ipcMessage {
+			onMsg(m)
+		}
+	}
+	return sc.Err()
+}
+
 // cc2 gw stream <网关> --attach <key>
 // 插件的 monitor 跑这个: 订阅本会话的入站消息, 每条打一行 —— Claude Code 会把
 // monitor 的每行 stdout 当作事件推进正在跑的会话。
@@ -263,49 +288,20 @@ func gwStreamCmd(args []string) {
 			"用法: cc2 gw stream <tg|ws|feishu> --attach <账号|目录>"))
 	attach := opt["attach"]
 	if attach == "" {
-		cwd, _ := os.Getwd()
-		attach = "default|" + cwd
-	}
-	// monitor 是 claude 拉起的, claude 退出它也退出; 守护进程可能晚一点才起来, 所以重试
-	for {
-		if err := streamOnce(kind, attach); err != nil {
-			fmt.Fprintf(os.Stderr, "cc2 gw stream: %v\n", err)
-		}
-		time.Sleep(5 * time.Second)
-	}
-}
-
-func streamOnce(kind, attach string) error {
-	conn, err := ipcDial(kind)
-	if err != nil {
-		return err
-	}
-	defer conn.Close()
-	if err := json.NewEncoder(conn).Encode(ipcMsg{Op: ipcSubscribe, Attach: attach}); err != nil {
-		return err
+		attach = deriveAttachKey()
 	}
 	name := gwProviderOf(kind).Name()
-	sc := bufio.NewScanner(conn)
-	sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-	for sc.Scan() {
-		var m ipcMsg
-		if json.Unmarshal(sc.Bytes(), &m) != nil || m.Op != ipcMessage {
-			continue
-		}
-		// 这一行会成为会话里的一个事件, 所以它得自带上下文与该怎么回
+	gwSubscribe(kind, attach, func(m ipcMsg) {
 		fmt.Println(renderInbound(kind, name, m))
-	}
-	return sc.Err()
+	})
 }
 
 // renderInbound 把一条入站消息渲染成给 Claude 看的一行。
 // 必须自包含: Claude 只看到这一行, 得知道是谁发的、说了什么、怎么回。
 func renderInbound(kind, name string, m ipcMsg) string {
 	var b strings.Builder
-	fmt.Fprintf(&b, "[%s] incoming message from %s: %s", name, m.Chat, flatten(m.Text))
-	for _, p := range m.Media {
-		fmt.Fprintf(&b, " | attachment: %s", p)
-	}
+	fmt.Fprintf(&b, "[%s] incoming message from %s: %s%s",
+		name, m.Chat, flatten(m.Text), flatten(renderAttachments(m.Media)))
 	// 明确指向工具: 模型对声明式工具的调用远比"记得去敲一条命令"可靠
 	fmt.Fprintf(&b, " -- ANSWER IT, then you MUST call the chat_reply tool "+
 		"(gateway=%q, chat_id=%q) to send your answer back. The person is on their phone "+

@@ -16,7 +16,6 @@ import (
 	"path/filepath"
 	"strings"
 	"sync"
-	"time"
 )
 
 const (
@@ -25,11 +24,6 @@ const (
 	// 所以这里不跟插件同名, 否则会得到 ..._cc2-gateway_cc2-gateway__... 这种重复。
 	mcpServerKey  = "chat"
 	mcpServerName = "cc2-gateway chat"
-
-	// channel 模式下用 --mcp-config 单独注册的 server 名。
-	// 走 "server:<名字>" 这条路是刻意的: 插件来源的 channel 还要过 marketplace 校验,
-	// 独立 server 只看 dev 标记, 少一处能对不上的地方。
-	mcpChannelKey = "cc2chat"
 
 	// 入站消息的 notification 方法与能力声明 —— 与官方 Channels 用的是同一条通道。
 	channelNotifyMethod = "notifications/claude/channel"
@@ -154,41 +148,21 @@ func gwMCPCmd(args []string) {
 // pushChannel 订阅守护进程, 把每条入站消息作为 channel notification 推进会话。
 func pushChannel(w *mcpWriter, kind, attach string) {
 	name := gwProviderOf(kind).Name()
-	for {
-		conn, err := ipcDial(kind)
-		if err == nil {
-			enc := json.NewEncoder(conn)
-			if enc.Encode(ipcMsg{Op: ipcSubscribe, Attach: attach}) == nil {
-				sc := bufio.NewScanner(conn)
-				sc.Buffer(make([]byte, 64*1024), 8*1024*1024)
-				for sc.Scan() {
-					var m ipcMsg
-					if json.Unmarshal(sc.Bytes(), &m) != nil || m.Op != ipcMessage {
-						continue
-					}
-					content := m.Text
-					for _, p := range m.Media {
-						content += "\n[attachment: " + p + "]"
-					}
-					// meta 的键必须是 /^[a-zA-Z_][a-zA-Z0-9_]*$/, 否则会被丢掉
-					w.send(map[string]any{
-						"jsonrpc": "2.0",
-						"method":  channelNotifyMethod,
-						"params": map[string]any{
-							"content": content,
-							"meta": map[string]string{
-								"gateway":  kind,
-								"platform": name,
-								"chat_id":  m.Chat,
-							},
-						},
-					})
-				}
-			}
-			conn.Close()
-		}
-		time.Sleep(5 * time.Second) // 守护进程可能还没起来 / 断了要重连
-	}
+	gwSubscribe(kind, attach, func(m ipcMsg) {
+		// meta 的键必须是 /^[a-zA-Z_][a-zA-Z0-9_]*$/, 否则会被丢掉
+		w.send(map[string]any{
+			"jsonrpc": "2.0",
+			"method":  channelNotifyMethod,
+			"params": map[string]any{
+				"content": m.Text + renderAttachments(m.Media),
+				"meta": map[string]string{
+					"gateway":  kind,
+					"platform": name,
+					"chat_id":  m.Chat,
+				},
+			},
+		})
+	})
 }
 
 func mcpHandle(req rpcReq, kinds []string, channelMode bool) (rpcResp, bool) {

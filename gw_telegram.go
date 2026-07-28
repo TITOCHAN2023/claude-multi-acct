@@ -4,13 +4,10 @@ package main
 
 import (
 	"bufio"
-	"bytes"
 	"context"
 	"encoding/json"
 	"fmt"
 	"io"
-	"mime/multipart"
-	"net/http"
 	"net/url"
 	"os"
 	"path/filepath"
@@ -21,7 +18,6 @@ import (
 
 type tgProvider struct{}
 
-func (tgProvider) Kind() string { return gwTelegram }
 func (tgProvider) Name() string { return "Telegram" }
 func (tgProvider) MaxLen() int  { return 3800 } // 上限 4096, 留出余量
 
@@ -181,26 +177,15 @@ func (tgProvider) SendFile(c *gwCreds, chatID, path, caption string) error {
 	if strings.HasPrefix(mimeOfPath(path), "image/") && !strings.HasSuffix(strings.ToLower(path), ".svg") {
 		method, field = "sendPhoto", "photo"
 	}
-	var body bytes.Buffer
-	w := multipart.NewWriter(&body)
-	w.WriteField("chat_id", chatID)
+	fields := map[string]string{"chat_id": chatID}
 	if caption != "" {
-		w.WriteField("caption", caption)
+		fields["caption"] = caption
 	}
-	part, err := w.CreateFormFile(field, filepath.Base(path))
+	req, err := multipartReq("POST", tgBase()+"/bot"+c.field("token")+"/"+method,
+		fields, field, filepath.Base(path), data)
 	if err != nil {
 		return err
 	}
-	if _, err := part.Write(data); err != nil {
-		return err
-	}
-	w.Close()
-
-	req, err := http.NewRequest("POST", tgBase()+"/bot"+c.field("token")+"/"+method, &body)
-	if err != nil {
-		return err
-	}
-	req.Header.Set("Content-Type", w.FormDataContentType())
 	resp, err := gwHTTPClient(c, 120*time.Second).Do(req)
 	if err != nil {
 		return err

@@ -57,7 +57,7 @@ func TestMcpToolPermName(t *testing.T) {
 
 func TestWriteGatewayPluginMonitorMode(t *testing.T) {
 	t.Setenv("CMA_HOME", t.TempDir())
-	dir, err := writeGatewayPlugin([]string{"tg", "ws"}, "acct|/p/x", "/opt/cc2", false)
+	dir, err := writeGatewayPlugin([]string{"tg", "ws"}, "acct|/p/x", "/opt/cc2")
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -92,31 +92,6 @@ func TestWriteGatewayPluginMonitorMode(t *testing.T) {
 		t.Error("bin/cc2-reply missing")
 	} else if fi.Mode().Perm()&0o111 == 0 {
 		t.Error("bin/cc2-reply is not executable")
-	}
-}
-
-// channel 模式不需要 monitor —— 入站走 MCP notification
-func TestWriteGatewayPluginChannelModeHasNoMonitors(t *testing.T) {
-	t.Setenv("CMA_HOME", t.TempDir())
-	dir, err := writeGatewayPlugin([]string{"tg"}, "acct|/p/x", "/opt/cc2", true)
-	if err != nil {
-		t.Fatal(err)
-	}
-	var monitors []monitorEntry
-	readJSON(t, filepath.Join(dir, "monitors", "monitors.json"), &monitors)
-	if len(monitors) != 0 {
-		t.Errorf("channel mode should have no monitors, got %v", monitors)
-	}
-	var mcp struct {
-		MCPServers map[string]struct{ Args []string } `json:"mcpServers"`
-	}
-	readJSON(t, filepath.Join(dir, ".mcp.json"), &mcp)
-	srv, ok := mcp.MCPServers[mcpServerKey]
-	if !ok {
-		t.Fatalf("mcp server %q missing: %v", mcpServerKey, mcp.MCPServers)
-	}
-	if !contains(srv.Args, "--channel") {
-		t.Errorf("channel mode must pass --channel: %v", srv.Args)
 	}
 }
 

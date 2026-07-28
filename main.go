@@ -23,6 +23,7 @@ import (
 	"path/filepath"
 	"regexp"
 	"sort"
+	"strconv"
 	"strings"
 	"sync"
 	"syscall"
@@ -394,6 +395,46 @@ func flagDirOf(name string) string {
 	return accountDir(name)
 }
 
+// claudeEnv 构造跑 claude 用的环境: 清掉第三方 provider 变量, 按需设/不设
+// CLAUDE_CONFIG_DIR。凡是要起 claude 的地方都走这里 —— 散着写会漂,
+// 漏掉 providerVars 就等于把第三方 provider 混进本该走官网账号的调用里。
+func claudeEnv(configDir string) []string {
+	var out []string
+	for _, e := range os.Environ() {
+		key, _, _ := strings.Cut(e, "=")
+		if providerVars[key] || key == "CLAUDE_CONFIG_DIR" {
+			continue
+		}
+		out = append(out, e)
+	}
+	if configDir != "" {
+		out = append(out, "CLAUDE_CONFIG_DIR="+configDir)
+	}
+	return out
+}
+
+// envSeconds 读一个"秒数"环境变量, 允许写成 30 或 30s。
+func envSeconds(key string, def time.Duration) time.Duration {
+	v := os.Getenv(key)
+	if v == "" {
+		return def
+	}
+	n, err := strconv.Atoi(strings.TrimSuffix(v, "s"))
+	if err != nil || n <= 0 {
+		return def
+	}
+	return time.Duration(n) * time.Second
+}
+
+// writeJSON 缩进写一个 JSON 文件。
+func writeJSON(path string, v any, perm os.FileMode) error {
+	b, err := json.MarshalIndent(v, "", "  ")
+	if err != nil {
+		return err
+	}
+	return os.WriteFile(path, b, perm)
+}
+
 // ---------- 启动 (核心: 替换进程 exec claude) ----------
 
 // configDir="" 表示默认账号(不设 CLAUDE_CONFIG_DIR); flagDir=开关标记所在目录
@@ -406,21 +447,8 @@ func execClaude(configDir, flagDir string, passArgs []string) {
 	argv = append(argv, flagsFor(flagDir)...)
 	argv = append(argv, passArgs...)
 
-	// 构造环境: 清掉第三方 provider 变量; 按需设/不设 CLAUDE_CONFIG_DIR
-	var newEnv []string
-	for _, e := range os.Environ() {
-		key, _, _ := strings.Cut(e, "=")
-		if providerVars[key] || key == "CLAUDE_CONFIG_DIR" {
-			continue
-		}
-		newEnv = append(newEnv, e)
-	}
-	if configDir != "" {
-		newEnv = append(newEnv, "CLAUDE_CONFIG_DIR="+configDir)
-	}
-
 	// syscall.Exec 替换当前进程 -> 交互式 claude 完全接管终端
-	if err := syscall.Exec(path, argv, newEnv); err != nil {
+	if err := syscall.Exec(path, argv, claudeEnv(configDir)); err != nil {
 		die(L("exec claude failed: %v", "exec claude 失败: %v"), err)
 	}
 }
@@ -433,7 +461,7 @@ func runDefault(args []string) {
 
 // kinds/rest 已拆分好的版本 (给已经调用过 splitGateways 的调用方复用)
 func runDefaultWith(kinds, args []string) {
-	extra := gwStartFor(kinds, "default", "", cmaHome())
+	extra := gwStartFor(kinds, "default", "")
 	execClaude("", cmaHome(), append(extra, args...))
 }
 
@@ -448,7 +476,7 @@ func launch(name string, args []string) {
 		runDefaultWith(kinds, rest)
 		return
 	}
-	extra := gwStartFor(kinds, name, dir, dir)
+	extra := gwStartFor(kinds, name, dir)
 	execClaude(dir, dir, append(extra, rest...))
 }
 
