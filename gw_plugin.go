@@ -46,88 +46,141 @@ type monitorEntry struct {
 	Description string `json:"description"`
 }
 
-// writeMCPConfig 写插件的 .mcp.json —— 回复工具就是从这里注册进会话的。
-func writeMCPConfig(dir, self string, args []string) error {
-	return writeJSON(filepath.Join(dir, ".mcp.json"), map[string]any{
-		"mcpServers": map[string]any{
-			mcpServerKey: map[string]any{"command": self, "args": args},
-		},
-	}, 0o644)
+// writeMCPConfig 写插件的 .mcp.json —— 回复工具与队伍工具都是从这里注册进会话的。
+func writeMCPConfig(dir string, servers map[string]any) error {
+	return writeJSON(filepath.Join(dir, ".mcp.json"), map[string]any{"mcpServers": servers}, 0o644)
 }
 
-// writePluginBase 写两种模式都要的那部分: 清单、MCP 配置、回复技能。
-// 差异部分(monitors / marketplace)由各自的调用方补。
-func writePluginBase(dir, self string, mcpArgs, kinds []string) error {
-	for _, sub := range []string{".claude-plugin", filepath.Join("skills", "reply")} {
+func mcpServerSpec(self string, args ...string) map[string]any {
+	return map[string]any{"command": self, "args": args}
+}
+
+// pluginSpec 描述"本次会话的插件里要放什么"。
+//
+// 网关和队伍都要往会话里塞 monitor + MCP 工具 + 免确认的权限, 但 claude 的
+// --settings 只能给一个 —— 所以两者必须合到同一个插件目录里, 不能各写各的。
+type pluginSpec struct {
+	self   string      // cc2 自己的绝对路径; monitor 与工具都要调用它
+	kinds  []string    // 挂了哪些聊天网关
+	tm     *teamMember // 入了哪个队 (nil = 没入队)
+	attach string      // 网关挂载点 (也用来给插件目录取名)
+}
+
+func (s pluginSpec) servers() map[string]any {
+	out := map[string]any{}
+	if len(s.kinds) > 0 {
+		out[mcpServerKey] = mcpServerSpec(s.self, "gw", "mcp", "--kinds", strings.Join(s.kinds, ","))
+	}
+	if s.tm != nil {
+		out[teamServerKey] = mcpServerSpec(s.self, "team", "mcp", s.tm.Team, "--as", s.tm.Role)
+	}
+	return out
+}
+
+func (s pluginSpec) monitors() []monitorEntry {
+	out := []monitorEntry{}
+	for _, k := range s.kinds {
+		out = append(out, monitorEntry{
+			Name: "cc2-" + k,
+			// shell 引用: attachKey 里有 | 和路径, 必须整个引起来
+			Command: fmt.Sprintf("%s gw stream %s --attach %s",
+				shellQuote(s.self), k, shellQuote(s.attach)),
+			Description: fmt.Sprintf("incoming %s messages for this session", gwProviderOf(k).Name()),
+		})
+	}
+	if s.tm != nil {
+		out = append(out, monitorEntry{
+			Name: "cc2-team-" + s.tm.Team,
+			Command: fmt.Sprintf("%s team stream %s --as %s",
+				shellQuote(s.self), shellQuote(s.tm.Team), shellQuote(s.tm.Role)),
+			Description: fmt.Sprintf("messages from teammates in %s", s.tm.Team),
+		})
+	}
+	return out
+}
+
+// allowTools 列出要免确认的工具 —— 每条消息都弹一次确认框, 协作就没意义了
+func (s pluginSpec) allowTools() []string {
+	var out []string
+	if len(s.kinds) > 0 {
+		out = append(out, mcpToolPerm("chat_reply"), mcpToolPerm("chat_send_file"))
+	}
+	if s.tm != nil {
+		out = append(out, mcpToolPermIn(teamServerKey, "team_send"),
+			mcpToolPermIn(teamServerKey, "team_members"))
+	}
+	return out
+}
+
+// writeSessionPlugin 生成(或刷新)本会话的插件目录, 返回其路径。
+func writeSessionPlugin(s pluginSpec) (string, error) {
+	dir := gwPluginDir(s.attach)
+	// 插件目录按"账号+目录"复用, 上一次可能挂了网关而这次没有 —— 残留的回复技能和
+	// 回复脚本会指向一个根本不存在的 MCP server, 先清干净再写。
+	os.RemoveAll(filepath.Join(dir, "skills"))
+	os.Remove(filepath.Join(dir, "bin", "cc2-reply"))
+	for _, sub := range []string{".claude-plugin", "bin", "monitors"} {
 		if err := os.MkdirAll(filepath.Join(dir, sub), 0o755); err != nil {
-			return err
+			return "", err
 		}
 	}
 	if err := writeJSON(filepath.Join(dir, ".claude-plugin", "plugin.json"), pluginManifest{
 		Name:        gwPluginName,
-		Description: "Chat gateway (Telegram / WhatsApp / Feishu) wired into this session by cc2",
+		Description: "Chat gateways and teammate sessions wired into this session by cc2",
 		Version:     version,
 	}, 0o644); err != nil {
-		return err
-	}
-	if err := writeMCPConfig(dir, self, mcpArgs); err != nil {
-		return err
-	}
-	return os.WriteFile(filepath.Join(dir, "skills", "reply", "SKILL.md"),
-		[]byte(gatewaySkill(kinds)), 0o644)
-}
-
-// writeGatewayPlugin 生成(或刷新)该挂载点的插件目录, 返回其路径。
-// self = cc2 自己的绝对路径; monitor 与回复脚本都要调用它。
-func writeGatewayPlugin(kinds []string, attachKey, self string) (string, error) {
-	dir := gwPluginDir(attachKey)
-	if err := os.MkdirAll(filepath.Join(dir, "bin"), 0o755); err != nil {
 		return "", err
 	}
-	if err := os.MkdirAll(filepath.Join(dir, "monitors"), 0o755); err != nil {
+	if err := writeMCPConfig(dir, s.servers()); err != nil {
 		return "", err
 	}
-	if err := writePluginBase(dir, self,
-		[]string{"gw", "mcp", "--kinds", strings.Join(kinds, ",")}, kinds); err != nil {
+	if err := writeJSON(filepath.Join(dir, "monitors", "monitors.json"), s.monitors(), 0o644); err != nil {
 		return "", err
 	}
-
-	monitors := []monitorEntry{}
-	for _, k := range kinds {
-		monitors = append(monitors, monitorEntry{
-			Name: "cc2-" + k,
-			// shell 引用: attachKey 里有 | 和路径, 必须整个引起来
-			Command: fmt.Sprintf("%s gw stream %s --attach %s",
-				shellQuote(self), k, shellQuote(attachKey)),
-			Description: fmt.Sprintf("incoming %s messages for this session", gwProviderOf(k).Name()),
-		})
+	if len(s.kinds) > 0 {
+		if err := writeSkill(dir, "reply", gatewaySkill(s.kinds)); err != nil {
+			return "", err
+		}
+		// bin/ 会被加进 Bash 的 PATH, 留作回复工具不可用时的兜底 (会走一次权限确认)
+		reply := "#!/bin/sh\n# 由 cc2 生成 —— 把回复发回聊天\nexec " + shellQuote(s.self) + " gw reply \"$@\"\n"
+		if err := os.WriteFile(filepath.Join(dir, "bin", "cc2-reply"), []byte(reply), 0o755); err != nil {
+			return "", err
+		}
 	}
-	if err := writeJSON(filepath.Join(dir, "monitors", "monitors.json"), monitors, 0o644); err != nil {
-		return "", err
+	if s.tm != nil {
+		if err := writeSkill(dir, "teammate", teamSkill(s.tm)); err != nil {
+			return "", err
+		}
 	}
-
-	// bin/ 会被加进 Bash 的 PATH, 留作回复工具不可用时的兜底 (会走一次权限确认)
-	reply := "#!/bin/sh\n# 由 cc2 生成 —— 把回复发回聊天\nexec " + shellQuote(self) + " gw reply \"$@\"\n"
-	if err := os.WriteFile(filepath.Join(dir, "bin", "cc2-reply"), []byte(reply), 0o755); err != nil {
-		return "", err
-	}
-
-	if err := writeSessionSettings(filepath.Join(dir, gwSessionSettings)); err != nil {
+	if err := writeSessionSettings(filepath.Join(dir, gwSessionSettings), s.allowTools()); err != nil {
 		return "", err
 	}
 	return dir, nil
 }
 
+func writeSkill(dir, name, body string) error {
+	sub := filepath.Join(dir, "skills", name)
+	if err := os.MkdirAll(sub, 0o755); err != nil {
+		return err
+	}
+	return os.WriteFile(filepath.Join(sub, "SKILL.md"), []byte(body), 0o644)
+}
+
+// writeGatewayPlugin 只挂网关(不入队)时的插件目录 —— 保留给现有调用方与测试。
+func writeGatewayPlugin(kinds []string, attachKey, self string) (string, error) {
+	return writeSessionPlugin(pluginSpec{self: self, kinds: kinds, attach: attachKey})
+}
+
 // writeSessionSettings 写会话级授权文件。
 //
-// 只放行网关自己的两个回复工具 —— 不放行的话每条回复都要人点一次确认, 网关就没意义了;
-// 放宽到 Bash 则等于给会话开了一个不必要的口子。
-func writeSessionSettings(path string) error {
+// 只放行 cc2 自己那几个工具 —— 不放行的话每条消息都要人点一次确认, 网关和队伍
+// 就都没意义了; 放宽到 Bash 则等于给会话开了一个不必要的口子。
+func writeSessionSettings(path string, allow []string) error {
+	if allow == nil {
+		allow = []string{}
+	}
 	return writeJSON(path, map[string]any{
-		"permissions": map[string]any{"allow": []string{
-			mcpToolPerm("chat_reply"),
-			mcpToolPerm("chat_send_file"),
-		}},
+		"permissions": map[string]any{"allow": allow},
 	}, 0o644)
 }
 
@@ -200,7 +253,23 @@ func writeChannelPlugin(self string) error {
 		return err
 	}
 	// 不带 --attach / --kinds: 装进去的插件是通用的, 由 MCP server 运行时推导
-	return writePluginBase(gwChannelPluginDir(), self, []string{"gw", "mcp", "--channel"}, gwKinds)
+	dir := gwChannelPluginDir()
+	if err := os.MkdirAll(filepath.Join(dir, ".claude-plugin"), 0o755); err != nil {
+		return err
+	}
+	if err := writeJSON(filepath.Join(dir, ".claude-plugin", "plugin.json"), pluginManifest{
+		Name:        gwPluginName,
+		Description: "Chat gateway (Telegram / WhatsApp / Feishu) as a native Claude Code channel",
+		Version:     version,
+	}, 0o644); err != nil {
+		return err
+	}
+	if err := writeMCPConfig(dir, map[string]any{
+		mcpServerKey: mcpServerSpec(self, "gw", "mcp", "--channel"),
+	}); err != nil {
+		return err
+	}
+	return writeSkill(dir, "reply", gatewaySkill(gwKinds))
 }
 
 // ensureChannelPlugin 幂等地把插件装进该账号的配置目录。
@@ -233,11 +302,11 @@ func ensureChannelPlugin(configDir, self string) error {
 // channelArgs 把 channel 模式要做的准备一次做完, 返回启动参数。
 // 任何一步失败都由调用方统一回落 monitor —— 失败点分散在 if/else 链里,
 // 每加一个前置条件就要再抄一遍回落文案。
-func channelArgs(configDir, self string) ([]string, error) {
+func channelArgs(configDir, self string, allow []string) ([]string, error) {
 	if err := ensureChannelPlugin(configDir, self); err != nil {
 		return nil, err
 	}
-	settings, err := channelSettings()
+	settings, err := channelSettings(allow)
 	if err != nil {
 		return nil, err
 	}
@@ -257,15 +326,19 @@ func channelLaunchArgs() []string {
 }
 
 // channelSettings 写出 channel 模式的会话级授权文件, 返回其路径。
-func channelSettings() (string, error) {
+// allow 里除了回复工具, 可能还有队伍工具 —— --settings 只能给一个, 必须并在一起。
+func channelSettings(allow []string) (string, error) {
 	if err := os.MkdirAll(gwDir(), 0o700); err != nil {
 		return "", err
 	}
 	path := filepath.Join(gwDir(), "channel-"+gwSessionSettings)
-	return path, writeSessionSettings(path)
+	return path, writeSessionSettings(path, allow)
 }
 
-// pruneGatewayPlugins 清掉不再对应任何活挂载点的插件目录
+// pruneGatewayPlugins 清掉不再对应任何活会话的插件目录。
+//
+// live 只有网关的挂载点, 但同一个根目录下还住着"只入了队、没挂网关"的会话插件 ——
+// 不把它们算进来的话, 任何一个网关守护进程跑一轮就会把正在用的队伍插件删掉。
 func pruneGatewayPlugins(live map[string]bool) {
 	entries, err := os.ReadDir(gwPluginsRoot())
 	if err != nil {
@@ -274,6 +347,11 @@ func pruneGatewayPlugins(live map[string]bool) {
 	keep := map[string]bool{}
 	for key := range live {
 		keep[filepath.Base(gwPluginDir(key))] = true
+	}
+	for _, t := range listTeams() {
+		for _, m := range liveTeamMembers(t) {
+			keep[filepath.Base(gwPluginDir(m.Account+"|"+m.Cwd))] = true
+		}
 	}
 	for _, e := range entries {
 		if !keep[e.Name()] {

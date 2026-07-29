@@ -75,8 +75,8 @@ var reserved = map[string]bool{
 	"use": true, "restore": true, "sessions": true, "ps": true,
 	"watch": true, "setlanguage": true, "lang": true, "version": true,
 	"help": true, "-h": true, "--help": true,
-	// 网关: 子命令与各网关别名, 否则 `cc2 <账号> tg` 会有歧义
-	"gw": true, "gateway": true,
+	// 网关与队伍: 子命令与各网关别名, 否则 `cc2 <账号> tg` / `cc2 <账号> team x` 会有歧义
+	"gw": true, "gateway": true, "team": true,
 	"tg": true, "telegram": true, "ws": true, "wa": true, "whatsapp": true,
 	"feishu": true, "lark": true, "fs": true,
 }
@@ -455,28 +455,28 @@ func execClaude(configDir, flagDir string, passArgs []string) {
 
 // 回落默认账号(垫底): 不设 CLAUDE_CONFIG_DIR, 用默认账号的开关
 func runDefault(args []string) {
-	kinds, rest := splitGateways(args)
-	runDefaultWith(kinds, rest)
+	kinds, tj, rest := splitHead(args)
+	runDefaultWith(kinds, tj, rest)
 }
 
-// kinds/rest 已拆分好的版本 (给已经调用过 splitGateways 的调用方复用)
-func runDefaultWith(kinds, args []string) {
-	extra := gwStartFor(kinds, "default", "")
+// 已拆分好的版本 (给已经调用过 splitHead 的调用方复用)
+func runDefaultWith(kinds []string, tj *teamJoin, args []string) {
+	extra := sessionStartFor(kinds, tj, "default", "")
 	execClaude("", cmaHome(), append(extra, args...))
 }
 
-// 启动指定账号。参数头部若是网关别名 (tg/ws/feishu) 则先接入网关再 exec claude;
-// 网关没提前登录好 -> 直接 die, 不回落。
+// 启动指定账号。参数头部若是网关别名 (tg/ws/feishu) 或 `team <队名> [角色]`,
+// 则先接入网关 / 入队再 exec claude; 网关没提前登录好 -> 直接 die, 不回落。
 func launch(name string, args []string) {
-	kinds, rest := splitGateways(args)
+	kinds, tj, rest := splitHead(args)
 	dir := accountDir(name)
 	if name == "" || !isDir(dir) {
 		fmt.Fprintf(os.Stderr, L("cc2: unknown account '%s' — falling back to the default account\n",
 			"cc2: 未知账号 '%s' —— 回落默认账号(垫底)\n"), name)
-		runDefaultWith(kinds, rest)
+		runDefaultWith(kinds, tj, rest)
 		return
 	}
-	extra := gwStartFor(kinds, name, dir)
+	extra := sessionStartFor(kinds, tj, name, dir)
 	execClaude(dir, dir, append(extra, rest...))
 }
 
@@ -971,6 +971,7 @@ func cmdHelp() {
   cc2 add <name> [--global]  add an account and log in; --global shares global settings
   cc2 <name> [args...]       launch claude as that account (args pass through, e.g. --resume)
   cc2 <name> tg|ws|feishu    same, and attach that chat gateway to the session
+  cc2 <name> team <t> [role] same, and join team <t> so this session can talk to teammates
   cc2 next [args...]         rotate: auto-pick the next account to spread usage
   cc2 link <name>           switch to [global]: symlink skills/plugins/settings into ~/.claude
   cc2 unlink <name>         switch to [isolated]: remove those symlinks, restore from backup
@@ -986,6 +987,7 @@ func cmdHelp() {
   cc2 watch stop | status             stop the running watch daemon / show its status
   cc2 gw login <tg|ws|feishu>         log in a chat gateway (see: cc2 gw help)
   cc2 gw ls | test | stop | log       manage gateways
+  cc2 team ls | log | rm              teams: two claude sessions talking (see: cc2 team help)
   cc2 setlanguage <english|chinese>   set UI language
   cc2 version               show version
   cc2 help                  this help
@@ -1046,10 +1048,11 @@ func main() {
 		rest = args[1:]
 	}
 	loadLang()
-	// version/help/网关 不触发初始化; 其余命令先做首次引导(仅库空时动作)。
-	// gw 尤其不能碰: 守护进程是后台起的, 不该在那里悄悄动账号库和 keychain。
+	// version/help/网关/队伍 不触发初始化; 其余命令先做首次引导(仅库空时动作)。
+	// gw 与 team 尤其不能碰: 守护进程和 monitor 都是后台起的, 不该在那里悄悄动
+	// 账号库和 keychain。
 	switch verb {
-	case "version", "-v", "--version", "help", "-h", "--help", "", "gw", "gateway":
+	case "version", "-v", "--version", "help", "-h", "--help", "", "gw", "gateway", "team":
 	default:
 		maybeInit()
 	}
@@ -1078,6 +1081,8 @@ func main() {
 		cmdWatch(rest)
 	case "gw", "gateway":
 		cmdGw(rest)
+	case "team":
+		cmdTeam(rest)
 	case "setlanguage", "lang":
 		cmdSetLanguage(rest)
 	case "version", "-v", "--version":

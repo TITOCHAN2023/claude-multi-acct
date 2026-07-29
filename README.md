@@ -128,6 +128,8 @@ cc2 ls                   # 列出账号 / 模式 / 启动参数开关 / 登录�
 cc2 rm work2             # 删除账号 (从不碰 ~/.claude)
 cc2 gw login tg          # 登录聊天网关 (完整用法: cc2 gw help)
 cc2 gw ls                # 网关一览: 登录态 / 守护进程 / 已挂载会话
+cc2 1 team soc 后台      # 入队 soc, 角色"后台"; 队友能直接跟这个会话说话
+cc2 team ls              # 队伍一览: 成员 / 角色 / 谁在线 / 谁是队长
 cc2 help
 ```
 
@@ -428,6 +430,108 @@ flowchart LR
 - **聊天里的对话和终端里的是两段独立会话。** claude 没有让两个客户端驱动同一个交互式 session 的接口；网关走的是 `claude -p`（headless），在**同一个账号、同一个目录**下另开一段对话，按 chat 记住 session id 并 `--resume`。所以终端里正在跑的东西不会被聊天打断。
 - **权限开关照旧生效。** 网关继承该账号的 `skip` 开关（`cc2 set work2 skip on`）；`rc`（`--remote-control`）是交互式专用，绝不会传给 headless。没开 `skip` 时，headless 遇到需要授权的工具调用会自己拒绝并继续，不会卡住等人。
 
+## 多 Agent 协作（team）
+
+让**两个正在跑的 claude 会话互相说话**——前端 Agent 和后台 Agent 自己联调，人不用在中间当传声筒：
+
+```bash
+# 终端 A (后台仓库)
+cd ~/Project/mino_server && cc2 1 team soc 后台
+
+# 终端 B (前端仓库)
+cd ~/Project/axon_web   && cc2 2 team soc 前端
+```
+
+之后 A 里的 Claude 可以直接问 B：
+
+```
+[team soc · 前端 replying to your 后台#3] /api/order 我这边 404 了，你那个路由是不是改成 /api/orders 了？
+```
+
+**第一个进队的人就是队长**（`cc2 team ls` 里的 ★）。不存在 `create` / `join` 两个动词——第一个进来的人顺手把队建了，于是"加入不存在的队"、"重复创建"这些错误分支根本不存在。
+
+不给角色就用账号名（`cc2 1 team soc` → 角色 `1`）。角色既是身份也是地址，**同一个角色同时只能有一个活会话**，否则"消息该进谁的会话"就没有答案。
+
+```bash
+cc2 <账号> team <队名> [角色]   # 入队(不存在则建)并启动 claude, 其余参数照旧透传
+cc2 team ls                     # 队伍 / 成员 / 在线状态 / 积压字节数
+cc2 team log soc -n 50          # 按时间看整队的消息往来
+cc2 team rm soc                 # 解散 (没人在线时才允许)
+cc2 team send soc --as 后台 --to 前端 "..."   # 脚本 / 排查用
+```
+
+可以和网关叠着用，顺序不限：`cc2 1 tg team soc 后台 --resume`。
+
+### 会话里多出来的三样东西
+
+| | 是什么 |
+|---|---|
+| `team_send(to, text)` | 发给某个队友，`"*"` 是广播 |
+| `team_members()` | 队里有谁、角色、代码在哪、在不在线、谁是队长 |
+| `~/.cc2/.teams/<队名>/shared/` | 所有成员都能读写的暂存区（自动 `--add-dir`） |
+
+**联调的东西走 `shared/`，不要塞进消息里**——API 契约、示例 payload、失败的请求响应、日志，扔进去再发一句"我放哪儿了"就行。
+
+对方的工作目录在 `team_members()` 里看得见，但**不会**自动 add-dir：知道代码在哪，但读不了也改不了，只能开口问。要开放自己 `--add-dir`。
+
+### 为什么没有守护进程
+
+网关有守护进程，是因为它要守一个**独占的外部连接**（一个 bot token 只能被一个进程长轮询）。队伍没有这种东西，照抄一个 hub 就是白加一个进程和一套生命周期。
+
+所以每个成员一个 **append-only 的信箱文件**：
+
+```
+~/.cc2/.teams/<队名>/
+  team.json              创建者与创建时间
+  members/<角色>.json    名片: 账号 / 目录 / pid    <- team_members() 的数据源
+  members/<角色>.seq     该角色发出去的消息计数 (只有它自己写, 所以不用锁)
+  members/<角色>.read    已投递进会话的字节偏移
+  inbox/<角色>.jsonl     别人 append, 本人 tail
+  shared/                共享暂存区
+```
+
+发消息 = 追加一行 JSON，收消息 = tail 自己的信箱。这个数据结构顺手消掉了一堆特殊情况：
+
+| 情况 | 换成 socket 就要处理 | 信箱文件 |
+|---|---|---|
+| 对方还没启动 | 消息丢了 | 躺在信箱里，它上线自己读 |
+| 对方崩了 | EPIPE / 清残留 sock | 无事发生 |
+| 想看聊了啥 | 抓包 | `cc2 team log` 就是把信箱并起来排个序 |
+| socket 路径 104 字节上限 | 要哈希绕开 | 不存在 |
+
+```mermaid
+flowchart LR
+    A["会话A · 后台<br/>cc2 1 team soc 后台"] -->|team_send| IB[("inbox/前端.jsonl")]
+    IB -->|monitor tail| B["会话B · 前端<br/>cc2 2 team soc 前端"]
+    B -->|team_send| IA[("inbox/后台.jsonl")]
+    IA -->|monitor tail| A
+    A <--> SH[("shared/")]
+    B <--> SH
+```
+
+投递机制和网关完全一样：插件里放一个 monitor 跑 `cc2 team stream`，它每打一行 stdout，Claude Code 就把那行当事件推进会话。**网关和队伍共用同一个插件目录**——`claude` 的 `--settings` 只能给一个，而免确认的权限就在里面，各写各的话后写的会把前一份顶掉。
+
+### 别让两个 Agent 互相客气
+
+这是 team 和网关最大的区别：**网关那头坐着人，人是天然的限流器**。换成两个 Agent，一句"收到，谢谢"就能让双方无限对发，每条消息还都会打断对方手上的活。
+
+所以：
+
+- 会话技能里明确写死**不许回执**：不需要回答就继续干自己的，沉默才是正确的回复。
+- 每条协作链带跳数，默认 **12 跳**封顶（`CMA_TEAM_MAX_HOP`）。超了 `team_send` 直接拒发，并往**队长**信箱塞一条"你们在原地打转，去叫人类"。
+- 跳数不用模型自己记——**读自己信箱的最后一条就知道当前在第几跳**，服务端算好，模型只管发。
+- 距上一条入站消息超过 10 分钟（`CMA_TEAM_CHAIN_WINDOW`）就当新话题另起一条链，免得人在终端里换了个题目继续干却被判超限。
+
+队长走了就由**剩下最早入队的**顶上——惰性推举，所以没有"退出时交接"那条代码路径，也就没有"队长突然消失"这个特殊情况。
+
+### 安全边界
+
+- 队伍目录 0700，信箱文件 0600。**能写你信箱的人 = 能往你会话里塞指令的人**，所以它和账号库一样只对你自己开放。
+- 队名和角色会变成文件名：拒绝 `/`、`\`、`..`、`.` 开头和控制字符，长度 64 字节封顶。中文角色名（`前端`）照常可用。
+- `cc2 team rm` 只删 `~/.cc2/.teams/` 里的东西，且**有人在线就拒绝**。
+- 队友的工作目录不会被 add-dir，跨仓库读写要人显式开。
+- 队伍不碰凭证、不碰默认账号，任何一步失败都只影响这次启动。
+
 ## 独立 / 全局 两种模式
 
 每个账号可在两种模式间切换。**凭证与登录态在两种模式下都完全独立**（keychain 按 `CLAUDE_CONFIG_DIR` 路径字符串 hash；而 `.claude.json`/`.credentials.json` 永不软链）：
@@ -492,6 +596,9 @@ stateDiagram-v2
 | `CMA_GW_TIMEOUT` | `600`（秒） | 网关里单次 headless claude 调用的超时 |
 | `CMA_GW_STEP_INTERVAL` | `4`（秒） | 过程消息攒批发送的间隔 |
 | `CMA_GW_NO_PLUGIN` | 空 | 设了就不注入会话插件，聊天一律走独立 headless 会话 |
+| `CMA_TEAM_MAX_HOP` | `12` | 一条协作链最多几跳，超了拒发并通知队长 |
+| `CMA_TEAM_CHAIN_WINDOW` | `600`（秒） | 距上一条入站消息超过它就当新话题另起一条链 |
+| `CMA_TEAM_POLL` | `1`（秒） | 队伍信箱的轮询间隔 |
 | `CMA_TG_API` | `https://api.telegram.org` | Telegram Bot API 地址（自建 Bot API server 时用） |
 | `https_proxy` / `ALL_PROXY` | — | 网关默认跟随；被内网中继挡住时用 `cc2 gw proxy <网关> direct` 绕开 |
 

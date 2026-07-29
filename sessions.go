@@ -206,6 +206,7 @@ func cmdSessions() {
 	if len(ss) == 0 {
 		fmt.Println(L("No claude session is currently in use.", "当前没有正在使用的 claude session。"))
 		printGatewaySessions()
+		printTeamSessions()
 		return
 	}
 	fmt.Printf(L("In-use claude sessions (%d):\n", "正在使用的 claude session (%d 个):\n"), len(ss))
@@ -239,6 +240,40 @@ func cmdSessions() {
 	fmt.Println(L("  ●busy=activity within 90s (approx)  ○idle=waiting; account 'default' means no CLAUDE_CONFIG_DIR",
 		"  ●忙=90秒内有活动(近似)  ○闲=空闲等待; 账号为默认(垫底)表示未设 CLAUDE_CONFIG_DIR"))
 	printGatewaySessions()
+	printTeamSessions()
+}
+
+// printTeamSessions 列出各队伍的成员 —— 上面那张进程表看不出谁跟谁在一个队里。
+func printTeamSessions() {
+	type row struct {
+		team string
+		m    teamMember
+	}
+	var rows []row
+	for _, t := range listTeams() {
+		for _, m := range liveTeamMembers(t) {
+			rows = append(rows, row{t, m})
+		}
+	}
+	if len(rows) == 0 {
+		return
+	}
+	fmt.Println()
+	fmt.Printf(L("Teams (%d member session(s) online):\n", "队伍 (%d 个成员会话在线):\n"), len(rows))
+	pf := "  %s%s%s%s%s\n"
+	fmt.Printf(pf, pad(L("TEAM", "队伍"), 14), pad(L("ROLE", "角色"), 14),
+		pad(L("ACCOUNT", "账号"), 14), pad(L("PID", "PID"), 10), L("DIRECTORY", "目录"))
+	fmt.Println("  " + strings.Repeat("-", 96))
+	for _, r := range rows {
+		role := r.m.Role
+		if r.m.Role == teamLeader(r.team) {
+			role += " ★"
+		}
+		fmt.Printf(pf, pad(r.team, 14), pad(role, 14), pad(r.m.Account, 14),
+			pad(fmt.Sprintf("%d", r.m.Pid), 10), r.m.Cwd)
+	}
+	fmt.Println(L("  ★ = leader;  these sessions can message each other with the team_send tool",
+		"  ★ = 队长;  这些会话之间可以用 team_send 工具直接说话"))
 }
 
 // printGatewaySessions 列出各网关上挂着的东西 —— 会话挂载点与后台挂载点。

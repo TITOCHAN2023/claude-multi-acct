@@ -30,11 +30,13 @@ const (
 	channelCapability   = "claude/channel"
 )
 
-// mcpToolPerm 拼出该工具在权限规则里的名字 —— 必须与 claude 的实际命名一致,
-// 拼错的后果是每条回复都弹确认框。
-func mcpToolPerm(tool string) string {
-	return fmt.Sprintf("mcp__plugin_%s_%s__%s", gwPluginName, mcpServerKey, tool)
+// mcpToolPermIn 拼出该工具在权限规则里的名字 —— 必须与 claude 的实际命名一致,
+// 拼错的后果是每条消息都弹确认框。
+func mcpToolPermIn(server, tool string) string {
+	return fmt.Sprintf("mcp__plugin_%s_%s__%s", gwPluginName, server, tool)
 }
+
+func mcpToolPerm(tool string) string { return mcpToolPermIn(mcpServerKey, tool) }
 
 type rpcReq struct {
 	JSONRPC string          `json:"jsonrpc"`

@@ -166,6 +166,12 @@ esac
 	proj := filepath.Join(tmp, "proj")
 	os.MkdirAll(filepath.Join(home, "work2"), 0o755)
 	os.MkdirAll(proj, 0o755)
+	// cc2 记的挂载点用的是 os.Getwd(), 那是解析过符号链接的路径; 而 macOS 上
+	// t.TempDir() 给的是 /var/... (指向 /private/var/...)。不在这里解析的话,
+	// 拿 e.proj 去比对挂载点就永远对不上。
+	if real, err := filepath.EvalSymlinks(proj); err == nil {
+		proj = real
+	}
 
 	e := &e2e{t: t, bin: bin, home: home, proj: proj, tg: newFakeTG(t)}
 	e.env = append(os.Environ(),

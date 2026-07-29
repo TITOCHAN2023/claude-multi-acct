@@ -305,23 +305,7 @@ func (a gwAttach) alive() bool { return a.Detached || processAlive(a.Pid) }
 // 文件锁: 多个 cc2 可能同时注册挂载点
 func withGwLock(kind string, fn func()) {
 	gwMkdir()
-	p := gwLockPath(kind)
-	for i := 0; i < 100; i++ {
-		f, err := os.OpenFile(p, os.O_CREATE|os.O_EXCL|os.O_WRONLY, 0o600)
-		if err == nil {
-			f.Close()
-			defer os.Remove(p)
-			fn()
-			return
-		}
-		// 陈旧锁 (>10s) 直接抢
-		if fi, e := os.Stat(p); e == nil && time.Since(fi.ModTime()) > 10*time.Second {
-			os.Remove(p)
-			continue
-		}
-		time.Sleep(30 * time.Millisecond)
-	}
-	fn() // 抢不到也别卡死用户
+	withFileLock(gwLockPath(kind), fn)
 }
 
 func readAttach(kind string) []gwAttach {
@@ -639,21 +623,14 @@ func splitGateways(args []string) ([]string, []string) {
 	return kinds, args[i:]
 }
 
-// gwStartFor: 启动路径统一入口 —— 过硬门槛、挂载、生成会话内插件。
-// 返回要额外传给 claude 的参数 (--plugin-dir), 让聊天消息能直接进这个会话。
-func gwStartFor(kinds []string, account, configDir string) []string {
-	if len(kinds) == 0 {
-		return nil
-	}
-	creds, err := gwPreflight(kinds)
-	if err != nil {
-		die("%v", err)
-	}
-	at := gwAttachAll(kinds, creds, account, configDir)
-
-	if os.Getenv("CMA_GW_NO_PLUGIN") != "" {
-		fmt.Fprintln(os.Stderr, L("  (CMA_GW_NO_PLUGIN set — chat goes to a separate headless session)",
-			"  (设了 CMA_GW_NO_PLUGIN —— 聊天将走独立的 headless 会话)"))
+// sessionStartFor: 启动路径统一入口 —— 网关过硬门槛并挂载、队伍登记成员, 然后把
+// 两者要的东西生成到同一个会话插件里。返回要额外传给 claude 的参数。
+//
+// 为什么合成一个入口: claude 的 --settings 只能给一个, 而免确认的权限就在里面。
+// 网关和队伍各写各的插件目录的话, 后写的那份 settings 会把前一份顶掉。
+func sessionStartFor(kinds []string, tj *teamJoin, account, configDir string) []string {
+	tm := teamStartFor(tj, account)
+	if len(kinds) == 0 && tm == nil {
 		return nil
 	}
 	self, err := os.Executable()
@@ -661,34 +638,81 @@ func gwStartFor(kinds []string, account, configDir string) []string {
 		return nil
 	}
 
-	// 只要有一个网关选了 channel 模式, 这次会话就整体走 channel
+	cwd, _ := os.Getwd()
+	attachKey := account + "|" + cwd
+	if len(kinds) > 0 {
+		creds, err := gwPreflight(kinds)
+		if err != nil {
+			die("%v", err)
+		}
+		attachKey = gwAttachAll(kinds, creds, account, configDir).key()
+
+		if os.Getenv("CMA_GW_NO_PLUGIN") != "" {
+			fmt.Fprintln(os.Stderr, L("  (CMA_GW_NO_PLUGIN set — chat goes to a separate headless session)",
+				"  (设了 CMA_GW_NO_PLUGIN —— 聊天将走独立的 headless 会话)"))
+			kinds = nil
+		} else if args, ok := gwChannelExtra(creds, configDir, self, tm); ok {
+			return args
+		}
+	}
+	if len(kinds) == 0 && tm == nil {
+		return nil
+	}
+
+	spec := pluginSpec{self: self, kinds: kinds, tm: tm, attach: attachKey}
+	dir, err := writeSessionPlugin(spec)
+	if err != nil {
+		// 插件生成失败不该挡住启动 —— 网关大不了退回 headless
+		fmt.Fprintf(os.Stderr, L("cc2: could not build the session plugin (%v); chat will use a separate headless session\n",
+			"cc2: 会话插件生成失败 (%v); 聊天将走独立的 headless 会话\n"), err)
+		return nil
+	}
+	if len(kinds) > 0 {
+		fmt.Fprintln(os.Stderr, L("  chat messages will land in THIS session (via the cc2-gateway plugin)",
+			"  聊天消息会直接进入本会话 (通过 cc2-gateway 插件)"))
+	}
+	args := []string{"--plugin-dir", dir, "--settings", filepath.Join(dir, gwSessionSettings)}
+	if tm != nil {
+		// 共享暂存区不在 cwd 里, 不 add-dir 的话会话根本读不了它
+		args = append(args, "--add-dir", teamSharedDir(tm.Team))
+	}
+	return args
+}
+
+// gwChannelExtra: 只要有一个网关选了 channel 模式, 这次会话的聊天就整体走 channel。
+// 准备失败则回落 monitor (返回 ok=false), 由调用方继续走插件那条路。
+func gwChannelExtra(creds map[string]*gwCreds, configDir, self string, tm *teamMember) ([]string, bool) {
 	channel := false
 	for _, c := range creds {
 		if c.mode() == gwModeChannel {
 			channel = true
 		}
 	}
-	if channel {
-		if args, err := channelArgs(configDir, self); err == nil {
-			fmt.Fprintln(os.Stderr, L("  chat messages arrive as native channel messages in THIS session",
-				"  聊天消息会作为原生 channel 消息进入本会话"))
-			return args
-		} else {
-			fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
-				"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
+	if !channel {
+		return nil, false
+	}
+	// channel 模式下网关走的是"装好的"插件, 但队伍的 monitor 还得靠 --plugin-dir;
+	// 两边的权限必须并进同一个 settings。
+	var extra []string
+	allow := []string{mcpToolPerm("chat_reply"), mcpToolPerm("chat_send_file")}
+	if tm != nil {
+		spec := pluginSpec{self: self, tm: tm, attach: tm.Account + "|" + tm.Cwd}
+		dir, err := writeSessionPlugin(spec)
+		if err != nil {
+			return nil, false
 		}
+		allow = append(allow, spec.allowTools()...)
+		extra = []string{"--plugin-dir", dir, "--add-dir", teamSharedDir(tm.Team)}
 	}
-
-	dir, err := writeGatewayPlugin(kinds, at.key(), self)
+	args, err := channelArgs(configDir, self, allow)
 	if err != nil {
-		// 插件生成失败不该挡住启动 —— 大不了退回 headless
-		fmt.Fprintf(os.Stderr, L("cc2: could not build the session plugin (%v); chat will use a separate headless session\n",
-			"cc2: 会话插件生成失败 (%v); 聊天将走独立的 headless 会话\n"), err)
-		return nil
+		fmt.Fprintf(os.Stderr, L("cc2: channel mode setup failed (%v); falling back to monitor mode\n",
+			"cc2: channel 模式准备失败 (%v); 回落 monitor 模式\n"), err)
+		return nil, false
 	}
-	fmt.Fprintln(os.Stderr, L("  chat messages will land in THIS session (via the cc2-gateway plugin)",
-		"  聊天消息会直接进入本会话 (通过 cc2-gateway 插件)"))
-	return []string{"--plugin-dir", dir, "--settings", filepath.Join(dir, gwSessionSettings)}
+	fmt.Fprintln(os.Stderr, L("  chat messages arrive as native channel messages in THIS session",
+		"  聊天消息会作为原生 channel 消息进入本会话"))
+	return append(args, extra...), true
 }
 
 // ---------- 桥接: 把一条聊天消息交给 claude ----------
